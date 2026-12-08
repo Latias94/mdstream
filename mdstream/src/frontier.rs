@@ -3,7 +3,8 @@ use std::ops::Range;
 use crate::{
     CodeBlockSyntax, CodeFenceMarker, Document, Limits, Node, NodeId, NodeKind, SemanticText,
     custom::{
-        CustomBlockSpec, CustomStartContext, custom_line_is_boundary, custom_start_context_at,
+        CustomBlockSpec, CustomStartContext, block_html_closer, custom_line_is_boundary,
+        custom_start_context_at,
     },
 };
 
@@ -25,6 +26,7 @@ pub(crate) struct FrontierState {
     pub(crate) frozen_root_count: usize,
     pub(crate) custom_start_context: CustomStartContext,
     pub(crate) next_checkpoint_bytes: usize,
+    pub(crate) fast_path: FastPathCache,
 }
 
 impl FrontierState {
@@ -34,6 +36,7 @@ impl FrontierState {
             frozen_root_count: 0,
             custom_start_context: CustomStartContext::DocumentStart,
             next_checkpoint_bytes: next_checkpoint_after(0, limits),
+            fast_path: FastPathCache::default(),
         }
     }
 
@@ -189,10 +192,14 @@ impl<'a> LinePrefix<'a> {
     }
 
     fn list(self) -> Option<ListPrefix<'a>> {
+        self.list_prefix(false)
+    }
+
+    fn list_prefix(self, known_list: bool) -> Option<ListPrefix<'a>> {
         let mut prefix = self.indented()?;
         let marker = prefix.rest().as_bytes();
         let (length, can_interrupt) = match *marker.first()? {
-            b'-' | b'+' | b'*' if !is_thematic_break(prefix.rest()) => (1, true),
+            b'-' | b'+' | b'*' if known_list || !is_thematic_break(prefix.rest()) => (1, true),
             b'0'..=b'9' => {
                 let digits = marker
                     .iter()
@@ -208,7 +215,11 @@ impl<'a> LinePrefix<'a> {
             _ => return None,
         };
         prefix.advance(length);
-        let blank = is_commonmark_blank_line(prefix.rest());
+        let blank = prefix
+            .rest()
+            .bytes()
+            .find(|&byte| !horizontal_space(byte))
+            .is_none_or(|byte| byte == b'\n');
         let marker_end = prefix;
         let spaces = prefix.spaces(5);
         if spaces == 0 && !blank {
@@ -394,7 +405,7 @@ fn interrupts_paragraph(prefix: LinePrefix<'_>, same_container: bool) -> bool {
         || is_thematic_break(text)
         || prefix.fence(&[]).is_some()
         || text.starts_with('>')
-        || text.starts_with("<!--")
+        || block_html_closer(text).is_some()
         || (text.starts_with("[^") && definition_marker_len(text).is_some())
         || prefix
             .list()
@@ -411,6 +422,14 @@ pub(super) struct ContainerScanner {
 }
 
 impl ContainerScanner {
+    pub(super) fn container_depth(&self) -> usize {
+        self.containers.len()
+    }
+
+    pub(super) fn continues_at_depth(&self, line: &str, depth: usize) -> bool {
+        continue_containers(&self.containers, line).1 >= depth
+    }
+
     /// Returns Markdown content outside fenced or indented code, and whether it continues a
     /// paragraph from the preceding line.
     pub(super) fn scan_line<'a>(
@@ -471,99 +490,46 @@ impl ContainerScanner {
             && !is_commonmark_blank_line(text)
             && atx_heading_content(text).is_none()
             && !is_thematic_break(text)
-            && !text.starts_with("<!--")
+            && block_html_closer(text).is_none()
             && definition_marker_len(text).is_none();
         Some((text, false))
     }
 }
 
-fn opening_line(source: &str, from: usize) -> (usize, &str, Option<usize>) {
+fn opening_line(source: &str, from: usize) -> (usize, &str) {
     let start = physical_line_start(source, from);
-    match source[start..].find('\n') {
-        Some(length) => (
-            start,
-            &source[start..start + length],
-            Some(start + length + 1),
-        ),
-        None => (start, &source[start..], None),
-    }
+    let line = source[start..]
+        .split_once('\n')
+        .map_or(&source[start..], |(line, _)| line);
+    (start, line)
 }
 
-/// Determine whether a fenced code block spanning `node_source` (absolute range in `full_source`)
-/// has an explicit closing fence line. Checks past `node_source.end` for a line terminator `\n`
-/// when `finishing == false` (so a partial trailing ```` ``` ```` without `\n` is NOT falsely
-/// treated as closed mid-stream); when `finishing == true`, EOF also terminates the closing line.
-pub(crate) fn fenced_code_is_explicitly_closed(
-    full_source: &str,
+/// Pulldown ends a fenced block on the explicit closer or on its last body line.
+/// Recover the exact container prefixes from the active parser ancestors.
+pub(crate) fn fenced_code_is_explicitly_closed<'a>(
+    source: &str,
     node_source: Range<usize>,
+    ancestors: impl IntoIterator<Item = (&'a NodeKind, usize)>,
     marker: CodeFenceMarker,
     length: u32,
     finishing: bool,
 ) -> bool {
-    if node_source.is_empty() || full_source.get(node_source.clone()).is_none() {
+    if node_source.is_empty() {
         return false;
     }
-    let (start, line, Some(body_start)) = opening_line(full_source, node_source.start) else {
+    let opener_start = physical_line_start(source, node_source.start);
+    let (last_start, last_line) = opening_line(source, node_source.end - 1);
+    if last_start <= opener_start || (!finishing && last_start + last_line.len() == source.len()) {
         return false;
-    };
-    let mut scanner = ContainerScanner::default();
-    // Only a fence starting in column zero proves its own top-level context. A continuation
-    // opener can be indented up to three columns beyond the list indent from an earlier line.
-    if let Some(fence) = LinePrefix::new(line)
-        .fence(&[])
-        .filter(|fence| fence.fence_indent_within_container == 0)
-    {
-        scanner.fence = Some(fence);
-    } else {
-        scanner = replay_container_prefix(&full_source[..start]);
-        // The node's range identifies a fresh opener even when previous bytes were framed as
-        // custom content by the compiler and contain an unrelated, unmatched fence.
-        scanner.fence = None;
-        scanner.scan_line(line, true);
     }
-    let Some(fence) = scanner
-        .fence
-        .filter(|fence| fence.marker == marker && fence.length == length)
-    else {
+    let Some((_, containers)) = fence_ancestor_prefix(source, ancestors, opener_start) else {
         return false;
     };
-    let mut offset = body_start;
-    for raw_line in full_source[body_start..].split_inclusive('\n') {
-        if offset >= node_source.end {
-            break;
-        }
-        let (line, terminated) = raw_line
-            .strip_suffix('\n')
-            .map_or((raw_line, false), |line| (line, true));
-        let (prefix, matched) = continue_containers(&scanner.containers, line);
-        if matched != scanner.containers.len() {
-            break;
-        }
-        if prefix.closes(fence) {
-            return terminated || finishing;
-        }
-        offset += raw_line.len();
-    }
-    false
-}
-
-fn replay_container_prefix(source: &str) -> ContainerScanner {
-    let mut scanner = ContainerScanner::default();
-    let mut comment = false;
-    for line in source.split_terminator('\n') {
-        if comment {
-            let (prefix, matched) = continue_containers(&scanner.containers, line);
-            if matched == scanner.containers.len() {
-                comment = !prefix.rest().contains("-->");
-                continue;
-            }
-        }
-        comment = scanner
-            .scan_line(line, true)
-            .and_then(|(text, _)| text.strip_prefix("<!--"))
-            .is_some_and(|content| !content.contains("-->"));
-    }
-    scanner
+    let (prefix, matched) = continue_containers(&containers, last_line);
+    matched == containers.len()
+        && prefix.indented().is_some_and(|prefix| {
+            looks_like_fence_close(prefix.rest(), marker_byte(marker), length as usize)
+        })
 }
 
 /// Choose the longest prefix whose successor proves it can be compiled independently.
@@ -733,11 +699,16 @@ pub(crate) fn should_compile_now(
     if !suffix.contains('\n') {
         return false;
     }
+    let compile_on_blank =
+        frontier_source.len() <= limits.immediate_compile_bytes.saturating_mul(4);
     let join = frontier_source.len().saturating_sub(suffix.len());
     frontier_source[physical_line_start(frontier_source, join)..]
         .split_inclusive('\n')
         .filter_map(|line| line.strip_suffix('\n'))
-        .any(|line| is_commonmark_blank_line(line) || is_structural_boundary(line, custom_blocks))
+        .any(|line| {
+            (compile_on_blank && is_commonmark_blank_line(line))
+                || is_structural_boundary(line, custom_blocks)
+        })
 }
 
 fn is_structural_boundary(line: &str, custom_blocks: &[CustomBlockSpec]) -> bool {
@@ -762,7 +733,10 @@ fn is_structural_boundary(line: &str, custom_blocks: &[CustomBlockSpec]) -> bool
     }
     // At this gate the preceding list indent is unknown. A fence-shaped line at column four
     // or beyond can still be a closer once the compiler consumes the list prefix.
-    let candidate = prefix.rest().trim_start_matches([' ', '\t']);
+    let mut candidate = prefix.rest().trim_start_matches([' ', '\t']);
+    while let Some(rest) = candidate.strip_prefix('>') {
+        candidate = rest.trim_start_matches([' ', '\t']);
+    }
     looks_like_fence_close(candidate, b'`', 3)
         || looks_like_fence_close(candidate, b'~', 3)
         || custom_line_is_boundary(line, custom_blocks)
@@ -778,95 +752,183 @@ pub(crate) fn next_checkpoint_after(remaining_frontier_bytes: usize, limits: &Li
         .max(min_step)
 }
 
-/// Try a fast path using the rightmost node chain and the physical lines touched by the append.
-pub(crate) fn try_fast_path(
-    doc: &Document,
-    frozen_root_count: usize,
-    prev_cursor: usize,
-    suffix: &str,
-    custom_blocks: &[CustomBlockSpec],
-) -> Option<FastPathPlan> {
-    let source = doc.source();
-    if suffix.is_empty()
-        || doc.projection_cursor() != prev_cursor
-        || doc.roots().len() <= frozen_root_count
-        || source.get(prev_cursor..) != Some(suffix)
-    {
-        return None;
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct FastPathCache {
+    cursor: usize,
+    line_start: usize,
+    text_line_safe: bool,
+    in_entity_tail: bool,
+    fence_ctx: Option<CachedOpenFence>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CachedOpenFence {
+    context: OpenFenceContext,
+    line_has_content: bool,
+    container_prefix_satisfied: bool,
+}
+
+impl CachedOpenFence {
+    fn unindented(self) -> bool {
+        self.context.list_indent == 0
+            && self.context.quote_depth == 0
+            && self.context.fence_indent_within_container == 0
     }
+}
+
+impl FastPathCache {
+    pub(crate) fn from_projection(doc: &Document, custom_blocks: &[CustomBlockSpec]) -> Self {
+        let cursor = doc.projection_cursor();
+        let source = doc.source();
+        let line_start = physical_line_start(source, cursor);
+        let line = &source[line_start..cursor];
+        let mut cache = Self {
+            cursor,
+            line_start,
+            ..Self::default()
+        };
+        let Some((leaf, parents)) = right_edge(doc, cursor) else {
+            return cache;
+        };
+        match &leaf.kind {
+            NodeKind::Text {
+                text: SemanticText::Source,
+            } => {
+                cache.text_line_safe = parents
+                    .last()
+                    .is_some_and(|parent| safe_text_line(&parent.kind, line, custom_blocks));
+                cache.in_entity_tail = line
+                    .bytes()
+                    .rev()
+                    .find(|&byte| byte != b'#' && !byte.is_ascii_alphanumeric())
+                    == Some(b'&');
+            }
+            NodeKind::CodeBlock {
+                syntax: CodeBlockSyntax::Fenced { marker, length },
+                ..
+            } if !leaf.closed => {
+                let (opener_start, opener) = opening_line(source, leaf.source.start);
+                // A newline must already have established the opener in the projection.
+                if opener_start < line_start {
+                    cache.fence_ctx = fence_ancestor_prefix(
+                        source,
+                        parents
+                            .iter()
+                            .map(|parent| (&parent.kind, parent.source.start)),
+                        opener_start,
+                    )
+                    .and_then(|(mut prefix, containers)| {
+                        prefix.line = opener;
+                        let context = prefix.fence(&containers)?;
+                        if context.marker != *marker || context.length != *length {
+                            return None;
+                        }
+                        let (mut prefix, matched) = continue_containers(&containers, line);
+                        let could_start_marker = prefix.starts_with_marker(*marker);
+                        let container_prefix_satisfied = matched == containers.len()
+                            && prefix.spaces(context.fence_indent_within_container)
+                                == context.fence_indent_within_container;
+                        let mut fence = CachedOpenFence {
+                            context,
+                            line_has_content: false,
+                            container_prefix_satisfied,
+                        };
+                        fence.line_has_content = !could_start_marker
+                            && if fence.unindented() {
+                                fence_line_has_content(line)
+                            } else {
+                                !is_commonmark_blank_line(prefix.rest())
+                            };
+                        Some(fence)
+                    });
+                }
+            }
+            _ => {}
+        }
+        cache
+    }
+
+    pub(crate) fn advance(&mut self, suffix: &str) {
+        if let Some(lf) = suffix.rfind('\n') {
+            self.line_start = self.cursor + lf + 1;
+            if let Some(fence) = &mut self.fence_ctx {
+                fence.line_has_content = fence_line_has_content(&suffix[lf + 1..]);
+            }
+        } else if let Some(fence) = &mut self.fence_ctx {
+            fence.line_has_content |= self.cursor - self.line_start + suffix.len() >= 4
+                || suffix.bytes().any(|byte| byte != b' ');
+        }
+        self.cursor += suffix.len();
+    }
+}
+
+fn fence_line_has_content(line: &str) -> bool {
+    line.len() >= 4 || line.bytes().any(|byte| byte != b' ')
+}
+
+fn right_edge(doc: &Document, cursor: usize) -> Option<(&Node, Vec<&Node>)> {
     let mut leaf = doc.node(*doc.roots().last()?)?;
     let mut parents = Vec::new();
     loop {
-        if leaf.source.end != prev_cursor {
+        if leaf.source.end != cursor {
             return None;
         }
         let Some(&child_id) = leaf.children.last() else {
-            break;
+            return Some((leaf, parents));
         };
         parents.push(leaf);
         leaf = doc.node(child_id)?;
     }
-    let ancestors = || parents.iter().rev().map(|node| node.id).collect();
-    let appended_range = prev_cursor..source.len();
+}
 
+/// Try a fast path using the rightmost node chain and the cached physical line prefix.
+pub(crate) fn try_fast_path(
+    doc: &Document,
+    frontier: &FrontierState,
+    prev_cursor: usize,
+    suffix: &str,
+) -> Option<FastPathPlan> {
+    if suffix.is_empty() || suffix.as_bytes().contains(&0) {
+        return None;
+    }
+    let cache = &frontier.fast_path;
+    if cache.cursor != prev_cursor
+        || doc.projection_cursor() != prev_cursor
+        || doc.roots().len() <= frontier.frozen_root_count
+    {
+        return None;
+    }
+    let (leaf, parents) = right_edge(doc, prev_cursor)?;
+    let ancestors = || parents.iter().rev().map(|node| node.id).collect();
+    let source = doc.source();
+    let appended_range = prev_cursor..source.len();
     match &leaf.kind {
         NodeKind::Text {
             text: SemanticText::Source,
         } if leaf.body.end == prev_cursor => {
-            let parent = parents.last()?;
-            let line_start = physical_line_start(source, prev_cursor);
-            safe_text_append(
-                &parent.kind,
-                &source[line_start..prev_cursor],
-                suffix,
-                custom_blocks,
-            )
-            .then(|| FastPathPlan::ExtendTextLeaf {
-                leaf_id: leaf.id,
-                ancestors: ancestors(),
-                appended_range,
-            })
+            let previous = source[..prev_cursor].chars().next_back()?;
+            (cache.text_line_safe && !cache.in_entity_tail && safe_text_append(previous, suffix))
+                .then(|| FastPathPlan::ExtendTextLeaf {
+                    leaf_id: leaf.id,
+                    ancestors: ancestors(),
+                    appended_range,
+                })
         }
-        NodeKind::CodeBlock {
-            syntax: CodeBlockSyntax::Fenced { marker, length },
-            text,
-            ..
-        } if !leaf.closed => {
-            let (opener_start, opener, body_start) = opening_line(source, leaf.source.start);
-            if body_start? > prev_cursor {
-                return None;
-            }
-            let (prefix, containers) =
-                fence_ancestor_prefix(source, &parents, opener_start, opener)?;
-            let fence = prefix.fence(&containers)?;
-            if fence.marker != *marker || fence.length != *length {
-                return None;
-            }
-            let unindented = fence.quote_depth == 0
-                && fence.list_indent == 0
-                && fence.fence_indent_within_container == 0;
-            let line_start = physical_line_start(source, prev_cursor);
-            if unindented {
-                if LinePrefix::new(&source[line_start..]).starts_with_marker(*marker)
-                    || suffix
-                        .split('\n')
-                        .skip(1)
-                        .any(|line| LinePrefix::new(line).starts_with_marker(*marker))
+        NodeKind::CodeBlock { text, .. } if !leaf.closed => {
+            let fence = cache.fence_ctx?;
+            let starts_with_marker =
+                |line| LinePrefix::new(line).starts_with_marker(fence.context.marker);
+            if fence.unindented() {
+                if (!fence.line_has_content && starts_with_marker(&source[cache.line_start..]))
+                    || suffix.split('\n').skip(1).any(starts_with_marker)
                 {
                     return None;
                 }
-            } else {
-                let (mut prefix, matched) =
-                    continue_containers(&containers, &source[line_start..prev_cursor]);
-                if suffix.contains('\n')
-                    || matched != containers.len()
-                    || prefix.starts_with_marker(*marker)
-                    || prefix.spaces(fence.fence_indent_within_container)
-                        < fence.fence_indent_within_container
-                    || is_commonmark_blank_line(prefix.rest())
-                {
-                    return None;
-                }
+            } else if !fence.container_prefix_satisfied
+                || !fence.line_has_content
+                || suffix.contains('\n')
+            {
+                return None;
             }
             Some(FastPathPlan::ExtendOpenCodeFence {
                 code_node_id: leaf.id,
@@ -880,39 +942,37 @@ pub(crate) fn try_fast_path(
     }
 }
 
-fn fence_ancestor_prefix<'a>(
+fn fence_ancestor_prefix<'a, 'b>(
     source: &'a str,
-    parents: &[&Node],
+    parents: impl IntoIterator<Item = (&'b NodeKind, usize)>,
     opener_start: usize,
-    opener: &'a str,
 ) -> Option<(LinePrefix<'a>, Vec<Container>)> {
     let mut containers = Vec::new();
+    let opener = &source[opener_start..];
     let mut active_line = None;
     let mut prefix = LinePrefix::new(opener);
-    // Ancestor offsets identify the original list markers, so appending to a nested fence
-    // requires reading only those opening lines and the current body line.
-    for parent in parents {
+    for (kind, offset) in parents {
         if !matches!(
-            parent.kind,
+            kind,
             NodeKind::BlockQuote { .. }
                 | NodeKind::ListItem { .. }
                 | NodeKind::FootnoteDefinition { .. }
         ) {
             continue;
         }
-        let (start, line, _) = opening_line(source, parent.source.start);
+        let start = physical_line_start(source, offset);
         if active_line != Some(start) {
-            let (continued, matched) = continue_containers(&containers, line);
+            let (continued, matched) = continue_containers(&containers, &source[start..]);
             if matched != containers.len() {
                 return None;
             }
             active_line = Some(start);
             prefix = continued;
         }
-        let (container, content) = match parent.kind {
+        let (container, content) = match kind {
             NodeKind::BlockQuote { .. } => (Container::Quote, prefix.quote()?),
             NodeKind::ListItem { .. } => {
-                let list = prefix.list()?;
+                let list = prefix.list_prefix(true)?;
                 (Container::Indent(list.indent), list.content)
             }
             NodeKind::FootnoteDefinition { .. } => (Container::Footnote, prefix.footnote()?),
@@ -931,26 +991,7 @@ fn fence_ancestor_prefix<'a>(
     Some((prefix, containers))
 }
 
-fn safe_text_append(
-    parent: &NodeKind,
-    line: &str,
-    suffix: &str,
-    custom_blocks: &[CustomBlockSpec],
-) -> bool {
-    const TRIGGERS: &[u8] = b"*_`[]()<>\\&!~$#|:\"'-=+.;/@^";
-    let Some(previous) = line.chars().next_back() else {
-        return false;
-    };
-    if !(previous.is_alphanumeric()
-        || (!previous.is_ascii() && !previous.is_whitespace())
-        || matches!(previous, ',' | '?'))
-        || suffix.ends_with(' ')
-        || suffix
-            .bytes()
-            .any(|byte| byte.is_ascii_control() || TRIGGERS.contains(&byte))
-    {
-        return false;
-    }
+fn safe_text_line(parent: &NodeKind, line: &str, custom_blocks: &[CustomBlockSpec]) -> bool {
     match parent {
         NodeKind::Heading { .. } => LinePrefix::new(line)
             .indented()
@@ -962,38 +1003,32 @@ fn safe_text_append(
             let content = line.trim_start_matches([' ', '\t']);
             !matches!(
                 content.as_bytes().first(),
-                Some(b'[' | b'|' | b'>' | b'#' | b'-' | b'=' | b'*' | b'+' | b'0'..=b'9')
+                Some(b'<' | b'[' | b'|' | b'>' | b'#' | b'-' | b'=' | b'*' | b'+' | b'0'..=b'9')
             ) && !(content.starts_with(":::")
                 && custom_blocks
                     .iter()
                     .any(|spec| spec.kind == crate::CustomBlockKind::Directive))
-                && line
-                    .bytes()
-                    .rev()
-                    .find(|&byte| byte != b'#' && !byte.is_ascii_alphanumeric())
-                    != Some(b'&')
         }
         _ => false,
     }
 }
 
+fn safe_text_append(previous: char, suffix: &str) -> bool {
+    const TRIGGERS: &[u8] = b"*_`[]()<>\\&!~$#|:\"'-=+.;/@^";
+    (previous.is_alphanumeric()
+        || (!previous.is_ascii() && !previous.is_whitespace())
+        || matches!(previous, ',' | '?'))
+        && !suffix.ends_with(' ')
+        && !suffix
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || TRIGGERS.contains(&byte))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::MdStream;
     use crate::{CodeBlockSyntax, Node, NodeKind, SemanticText, Stability};
-    use pulldown_cmark::{Event, Parser, Tag};
-
-    fn first_fence(source: &str) -> Range<usize> {
-        Parser::new(source)
-            .into_offset_iter()
-            .find_map(|(event, range)| match event {
-                Event::Start(Tag::CodeBlock(pulldown_cmark::CodeBlockKind::Fenced(_))) => {
-                    Some(range)
-                }
-                _ => None,
-            })
-            .expect("a fenced code block")
-    }
 
     #[test]
     fn nested_fences_are_closed_even_if_the_range_omits_the_newline() {
@@ -1005,21 +1040,19 @@ mod tests {
             "- > ```cpp\n  > x\n  > ```\n",
             ">\t```cpp\n>\tx\n>\t```  \t\n",
         ] {
-            let range = first_fence(source);
-            let line_start = source[..range.start].rfind('\n').map_or(0, |n| n + 1);
-            for start in [line_start, range.start] {
-                assert!(
-                    fenced_code_is_explicitly_closed(
-                        source,
-                        start..range.end,
-                        CodeFenceMarker::Backtick,
-                        3,
-                        false,
-                    ),
-                    "{source:?}"
-                );
-            }
+            let mut stream = MdStream::new();
+            stream.push(source).unwrap();
+            assert!(code_closed(&stream), "{source:?}");
         }
+    }
+
+    fn code_closed(stream: &MdStream) -> bool {
+        stream
+            .document()
+            .nodes()
+            .find(|node| matches!(node.kind, NodeKind::CodeBlock { .. }))
+            .expect("a fenced code block")
+            .is_closed()
     }
 
     #[test]
@@ -1032,22 +1065,11 @@ mod tests {
             ("- ~~~\n\tfoo\n  ~~~\u{00a0}\n", false),
             ("- ~~~\n\tfoo\n  ~~\n", false),
         ] {
-            let range = first_fence(source);
-            assert!(
-                !fenced_code_is_explicitly_closed(
-                    source,
-                    range.clone(),
-                    CodeFenceMarker::Tilde,
-                    3,
-                    false,
-                ),
-                "{source:?}"
-            );
-            assert_eq!(
-                fenced_code_is_explicitly_closed(source, range, CodeFenceMarker::Tilde, 3, true,),
-                closed,
-                "{source:?}"
-            );
+            let mut stream = MdStream::new();
+            stream.push(source).unwrap();
+            assert!(!code_closed(&stream), "{source:?}");
+            stream.finish().unwrap();
+            assert_eq!(code_closed(&stream), closed, "{source:?}");
         }
     }
 
@@ -1207,8 +1229,9 @@ mod tests {
             ("\n", "let a = 1;\n", false),
             ("\n", "a continuation\n", false),
             ("\n", "\u{00a0}\n", false),
-            ("\n \t", "\n", true),
+            ("\n \t", "\n", false),
             ("\n~~", "~\n", true),
+            ("\n", "    > > ~~~\n", true),
             ("\n", "# Heading\n", true),
             ("\n", "# Heading", false),
             ("\n", "- - -\n", true),
@@ -1236,6 +1259,19 @@ mod tests {
             &specs,
             &limits
         ));
+    }
+
+    fn fast_path(
+        doc: &Document,
+        cursor: usize,
+        suffix: &str,
+        custom: &[CustomBlockSpec],
+    ) -> Option<FastPathPlan> {
+        let frontier = FrontierState {
+            fast_path: FastPathCache::from_projection(doc, custom),
+            ..FrontierState::default()
+        };
+        try_fast_path(doc, &frontier, cursor, suffix)
     }
 
     // The stream compiler is separate. Build exactly the already-projected right edge that this
@@ -1288,7 +1324,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            try_fast_path(&doc, 0, source.len(), suffix, &[]),
+            fast_path(&doc, source.len(), suffix, &[]),
             Some(FastPathPlan::ExtendTextLeaf {
                 leaf_id: NodeId::new(1),
                 ancestors: vec![NodeId::new(0)],
@@ -1312,9 +1348,8 @@ mod tests {
                 ],
             );
             assert_eq!(
-                try_fast_path(
+                fast_path(
                     &doc,
-                    0,
                     source.len(),
                     suffix,
                     &[CustomBlockSpec::directive("note")]
@@ -1332,13 +1367,13 @@ mod tests {
                 (text.clone(), 3..4),
             ],
         );
-        assert_eq!(try_fast_path(&doc, 0, 5, "b", &[]), None);
+        assert_eq!(fast_path(&doc, 5, "b", &[]), None);
         let doc = projected(
             "# cap ###",
             "x",
             vec![(NodeKind::Heading { level: 1 }, 0..9), (text, 2..5)],
         );
-        assert_eq!(try_fast_path(&doc, 0, 9, "x", &[]), None);
+        assert_eq!(fast_path(&doc, 9, "x", &[]), None);
     }
 
     #[test]
@@ -1372,7 +1407,7 @@ mod tests {
                 normalized_delta: None,
             });
             assert_eq!(
-                try_fast_path(&doc, 0, source.len(), suffix, &[]),
+                fast_path(&doc, source.len(), suffix, &[]),
                 expected,
                 "{source:?} + {suffix:?}"
             );
@@ -1409,7 +1444,7 @@ mod tests {
                 appended_range: end..doc.source().len(),
                 normalized_delta: Some(suffix.into()),
             });
-            assert_eq!(try_fast_path(&doc, 0, end, suffix, &[]), expected);
+            assert_eq!(fast_path(&doc, end, suffix, &[]), expected);
         }
     }
 }

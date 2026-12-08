@@ -50,8 +50,8 @@ impl Default for TailRepairOptions {
 
 /// Piecewise mapping from a byte range in [`RepairedTail::text`] back to canonical raw tail bytes.
 ///
-/// Replacements map to the bytes they replace. Synthetic suffix bytes map to the zero-width
-/// anchor `raw_len..raw_len`.
+/// Replacements map to the bytes they replace. Synthetic bytes map to a zero-width anchor
+/// at the insertion point, or at the end of the raw tail when appended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceMapSegment {
     pub repaired: Range<usize>,
@@ -233,6 +233,11 @@ pub fn repair_markdown_tail(raw_tail: &str, options: &TailRepairOptions) -> Repa
             inline.break_paragraph();
             containers.truncate(kept);
             while let Some(container) = prefix.open_container() {
+                if matches!(container, Container::Footnote)
+                    && matches!(containers.last(), Some(Container::Footnote))
+                {
+                    containers.pop();
+                }
                 containers.push(container);
             }
             (indent, content) = prefix.content();
@@ -274,7 +279,10 @@ pub fn repair_markdown_tail(raw_tail: &str, options: &TailRepairOptions) -> Repa
     if !inline.in_math() {
         keep_end = html_block
             .and_then(|block| block.last_tag)
-            .filter(|&start| can_strip_html(raw_tail, start, options))
+            .filter(|&start| {
+                can_strip_incomplete_html(raw_tail, start, options)
+                    && !HtmlTag::new(start).has_terminator(&raw_tail[start..])
+            })
             .unwrap_or(keep_end);
     }
     inline.repair(raw_tail, keep_end, &containers, options)
@@ -443,6 +451,7 @@ fn complete_tag_rest(mut rest: &str, closing: bool) -> Option<&str> {
 enum Container {
     Quote,
     List(usize),
+    Footnote,
 }
 
 #[derive(Clone, Copy)]
@@ -499,6 +508,7 @@ impl<'a> LinePrefix<'a> {
         let matched = match container {
             Container::Quote => next.spaces(4) < 4 && next.quote(),
             Container::List(indent) => next.spaces(indent) == indent || next.rest.is_empty(),
+            Container::Footnote => next.spaces(4) == 4 || next.rest.is_empty(),
         };
         if matched {
             *self = next;
@@ -515,6 +525,11 @@ impl<'a> LinePrefix<'a> {
         if next.quote() {
             *self = next;
             return Some(Container::Quote);
+        }
+        if let Some(marker_len) = footnote_marker_len(next.rest) {
+            // The parser starts a fresh line prefix after the definition marker and padding.
+            *self = Self::new(next.rest[marker_len..].trim_start_matches(HORIZONTAL_SPACE));
+            return Some(Container::Footnote);
         }
         let (marker_len, _) = list_marker(next.rest)?;
         if is_thematic_break(next.rest) {
@@ -538,6 +553,30 @@ impl<'a> LinePrefix<'a> {
         let indent = self.spaces(4);
         (indent, self.rest.trim_start_matches(HORIZONTAL_SPACE))
     }
+}
+
+fn footnote_marker_len(line: &str) -> Option<usize> {
+    let label = line.strip_prefix("[^")?;
+    let mut chars = label.char_indices().peekable();
+    let mut has_content = false;
+    while let Some((index, ch)) = chars.next() {
+        match ch {
+            '[' => return None,
+            ']' => {
+                return (has_content && label.as_bytes().get(index + 1) == Some(&b':'))
+                    .then_some(index + 4);
+            }
+            '\\' if chars
+                .peek()
+                .is_some_and(|(_, ch)| ch.is_ascii_punctuation()) =>
+            {
+                chars.next();
+                has_content = true;
+            }
+            _ => has_content |= !ch.is_ascii_whitespace(),
+        }
+    }
+    None
 }
 
 // The bool indicates whether the marker can interrupt an existing paragraph.
@@ -611,6 +650,7 @@ fn interrupts_paragraph(line: &str, same_container: bool, in_math: bool) -> bool
         || atx_marker_len(line) != 0
         || Fence::opening(line).is_some()
         || (!in_math && is_thematic_break(line))
+        || footnote_marker_len(line).is_some()
         || list_marker(line).is_some_and(|(_, can_interrupt)| !same_container || can_interrupt)
 }
 
@@ -709,6 +749,12 @@ impl HtmlTag {
             }
         }
         false
+    }
+
+    fn has_terminator(mut self, raw: &str) -> bool {
+        raw.bytes()
+            .filter(|byte| !matches!(byte, b'\r' | b'\n'))
+            .any(|byte| self.consume(byte))
     }
 }
 
@@ -938,7 +984,7 @@ impl InlineScan {
                 }
             }
             Literal::Html(tag) => {
-                if can_strip_html(visible, tag.start, options) {
+                if can_strip_incomplete_html(visible, tag.start, options) {
                     edit = TailEdit::Keep(tag.start);
                 } else {
                     self.delimiters.clear();
@@ -975,7 +1021,7 @@ impl InlineScan {
             Literal::None => {}
         }
 
-        let has_closer = !suffix.is_empty();
+        let has_literal_closer = !suffix.is_empty();
         let content_end = edit.content_end();
         for delimiter in self.delimiters.iter().rev().filter(|d| d.end < content_end) {
             let count = match delimiter.marker {
@@ -987,10 +1033,7 @@ impl InlineScan {
             };
             suffix.extend(std::iter::repeat_n(char::from(delimiter.marker), count));
         }
-        if !has_closer && !suffix.is_empty() && edit.ends_with_escape(raw) {
-            suffix.insert(0, '\\');
-        }
-        edit.apply(raw, &suffix)
+        edit.apply(raw, suffix, has_literal_closer)
     }
 }
 
@@ -999,14 +1042,13 @@ fn append_container_prefix(text: &mut String, containers: &[Container]) {
         match *container {
             Container::Quote => text.push_str("> "),
             Container::List(indent) => text.extend(std::iter::repeat_n(' ', indent)),
+            Container::Footnote => text.push_str("    "),
         }
     }
 }
 
-fn can_strip_html(raw: &str, start: usize, options: &TailRepairOptions) -> bool {
-    options.incomplete_html_tags
-        && !raw[start..].contains('>')
-        && !code_span_overlaps(raw, start..raw.len())
+fn can_strip_incomplete_html(raw: &str, start: usize, options: &TailRepairOptions) -> bool {
+    options.incomplete_html_tags && !code_span_overlaps(raw, start..raw.len())
 }
 
 // Unfinished or malformed markup can expose its bytes as ordinary Markdown. Check for a matching
@@ -1050,16 +1092,7 @@ impl TailEdit {
         }
     }
 
-    fn ends_with_escape(&self, raw: &str) -> bool {
-        match self {
-            Self::Keep(end) => ends_with_escape(&raw[..*end]),
-            Self::Label(label) if label.is_empty() => ends_with_escape(&raw[..label.start - 1]),
-            Self::Label(label) => ends_with_escape(&raw[label.clone()]),
-            Self::Pending(..) => false,
-        }
-    }
-
-    fn apply(self, raw: &str, suffix: &str) -> RepairedTail {
+    fn apply(self, raw: &str, mut suffix: String, has_literal_closer: bool) -> RepairedTail {
         let raw_len = raw.len();
         if matches!(self, Self::Keep(end) if end == raw_len) && suffix.is_empty() {
             return RepairedTail::identity(raw);
@@ -1069,19 +1102,34 @@ impl TailEdit {
             raw_len,
             segments: Vec::new(),
         };
-        match self {
-            Self::Keep(end) => repaired.append_segment(&raw[..end], 0..end),
+        let preserved = match self {
+            Self::Keep(end) => 0..end,
             Self::Label(label) => {
                 let prefix = label.start - 1;
                 repaired.append_segment(&raw[..prefix], 0..prefix);
-                repaired.append_segment(&raw[label.clone()], label);
+                label
             }
             Self::Pending(destination, sentinel) => {
                 repaired.append_segment(&raw[..destination.start], 0..destination.start);
                 repaired.append_segment(&format!("({sentinel})"), destination);
+                raw_len..raw_len
             }
+        };
+        let start = preserved.start;
+        let end = preserved.end;
+        let emphasis_only = !has_literal_closer && !suffix.is_empty();
+        let insert_at = if emphasis_only {
+            start + raw[preserved].trim_end_matches(HORIZONTAL_SPACE).len()
+        } else {
+            end
+        };
+        repaired.append_segment(&raw[start..insert_at], start..insert_at);
+        if emphasis_only && ends_with_escape(&repaired.text) {
+            suffix.insert(0, '\\');
         }
-        repaired.append_segment(suffix, raw_len..raw_len);
+        let anchor = if insert_at < end { insert_at } else { raw_len };
+        repaired.append_segment(&suffix, anchor..anchor);
+        repaired.append_segment(&raw[insert_at..end], insert_at..end);
         repaired
     }
 }
@@ -1143,6 +1191,48 @@ mod tests {
             ("**first\n# *second", "**first\n# *second*"),
             ("# *done\n", "# *done\n"),
         ]);
+    }
+
+    #[test]
+    fn inserts_formatting_closers_before_trailing_horizontal_space() {
+        use pulldown_cmark::{Event, Parser, Tag};
+
+        assert_repairs(&[
+            ("**hello ", "**hello** "),
+            ("_hello\t", "_hello_\t"),
+            ("~~hello \t", "~~hello~~ \t"),
+            ("**hello\\ ", "**hello\\\\** "),
+        ]);
+
+        let raw = "**你好 \t";
+        let end = "**你好".len();
+        let repaired = repair_markdown_tail(raw, &TailRepairOptions::default());
+        assert_eq!(repaired.text, "**你好** \t");
+        assert!(
+            Parser::new(&repaired.text).any(|event| matches!(event, Event::Start(Tag::Strong)))
+        );
+        assert_eq!(
+            repaired.segments,
+            [
+                SourceMapSegment {
+                    repaired: 0..end,
+                    raw: 0..end,
+                },
+                SourceMapSegment {
+                    repaired: end..end + 2,
+                    raw: end..end,
+                },
+                SourceMapSegment {
+                    repaired: end + 2..repaired.text.len(),
+                    raw: end..raw.len(),
+                },
+            ]
+        );
+        assert_eq!(repaired.map_range(raw, end..end + 2), end..end);
+        assert_eq!(
+            repaired.map_range(raw, end + 2..repaired.text.len()),
+            end..raw.len()
+        );
     }
 
     #[test]
@@ -1247,6 +1337,12 @@ mod tests {
             ("```\ntext\n```\n---", "```\ntext\n```\n---"),
             ("**paragraph\n-", "**paragraph**"),
             ("Hello <span class=\"x", "Hello "),
+            ("Hello <span title=\"a > b", "Hello "),
+            ("Hello <span title='a > b'", "Hello "),
+            ("<div title=\"a > b", ""),
+            ("Hello `<span title=\"a > b`", "Hello `<span title=\"a > b`"),
+            ("Hello <span title=\"a > `b`", "Hello <span title=\"a > `b`"),
+            ("Hello <span title='a > b'>", "Hello <span title='a > b'>"),
             ("Hello </div", "Hello "),
             ("text <x `foo> <tag `bar", "text <x `foo> <tag `bar"),
             ("<div", ""),
@@ -1274,6 +1370,10 @@ mod tests {
             "42) text\n    ~~~\n    ![no](url",
             "- > ````\n  > ```\n  > **no",
             ">\t-\t~~~\n>\t\t[no](url",
+            "[^n]: ~~~\n    **sample",
+            "> [^n]: ~~~\n>     **sample",
+            "text\n[^n]:\n\t~~~\n\t**sample",
+            "[^a\\]b]: ~~~\n    **sample",
             "```\n``` not a closer\n**no",
             "```\n```\u{a0}\n**no",
         ] {
@@ -1296,6 +1396,12 @@ mod tests {
             ("> ```\n> **no\n*live", "> ```\n> **no\n*live*"),
             ("- ```\n  **no\n- *live", "- ```\n  **no\n- *live*"),
             ("    ```\n    **no\n*live", "    ```\n    **no\n*live*"),
+            (
+                "[^n]: ~~~\n    **no\n    ~~~\n    *live",
+                "[^n]: ~~~\n    **no\n    ~~~\n    *live*",
+            ),
+            ("[^n]: ~~~\n    **no\n*live", "[^n]: ~~~\n    **no\n*live*"),
+            ("[^]: ~~~\n    **live", "[^]: ~~~\n    **live**"),
         ]);
     }
 

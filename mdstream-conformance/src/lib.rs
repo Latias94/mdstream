@@ -25,6 +25,8 @@ pub struct NormalizedNode {
     pub destination: Option<String>,
     pub title: Option<String>,
     pub info: Option<String>,
+    pub code_syntax: Option<String>,
+    pub resource_summary: Option<String>,
     pub level: Option<u8>,
     pub ordered: Option<bool>,
     pub start: Option<u64>,
@@ -32,6 +34,8 @@ pub struct NormalizedNode {
     pub checked: Option<bool>,
     pub attributes: BTreeMap<String, String>,
     pub source: (usize, usize),
+    pub body: (usize, usize),
+    pub closed: bool,
     pub children: Vec<NormalizedNode>,
 }
 
@@ -47,6 +51,7 @@ fn normalize_node(doc: &Document, id: NodeId) -> NormalizedNode {
     let mut destination = None;
     let mut title = None;
     let mut info = None;
+    let mut code_syntax = None;
     let mut level = None;
     let mut ordered = None;
     let mut start = None;
@@ -101,8 +106,11 @@ fn normalize_node(doc: &Document, id: NodeId) -> NormalizedNode {
             text = doc.display_text(id).map(|c| c.into_owned());
             "inline_code".to_string()
         }
-        NodeKind::CodeBlock { info: i, .. } => {
+        NodeKind::CodeBlock {
+            info: i, syntax, ..
+        } => {
             info = i.clone();
+            code_syntax = Some(format!("{syntax:?}"));
             text = doc.display_text(id).map(|c| c.into_owned());
             "code_block".to_string()
         }
@@ -161,6 +169,13 @@ fn normalize_node(doc: &Document, id: NodeId) -> NormalizedNode {
         destination,
         title,
         info,
+        code_syntax,
+        resource_summary: node.kind.referenced_resource().map(|id| {
+            let resource = doc
+                .resource(id)
+                .expect("node resource must exist in document");
+            format!("{:?}", resource.kind)
+        }),
         level,
         ordered,
         start,
@@ -168,12 +183,60 @@ fn normalize_node(doc: &Document, id: NodeId) -> NormalizedNode {
         checked,
         attributes,
         source: (node.source.start, node.source.end),
+        body: (node.body.start, node.body.end),
+        closed: node.is_closed(),
         children: node
             .children
             .iter()
             .map(|&child| normalize_node(doc, child))
             .collect(),
     }
+}
+
+fn build_stream(
+    custom_blocks: &[CustomBlockSpec],
+    limits: Limits,
+    tail_repair: Option<TailRepairOptions>,
+) -> MdStream {
+    let mut builder = MdStream::builder().limits(limits);
+    for spec in custom_blocks {
+        builder = builder.custom_block(spec.clone());
+    }
+    if let Some(repair) = tail_repair {
+        builder = builder.tail_repair(repair);
+    }
+    builder.build().expect("valid stream builder")
+}
+
+/// Compare a fully projected live prefix with a fresh one-shot stream in the same configuration.
+pub fn assert_live_prefix_matches(
+    stream: &MdStream,
+    custom: &[CustomBlockSpec],
+    limits: Limits,
+    tail_repair: Option<TailRepairOptions>,
+) {
+    let doc = stream.document();
+    assert!(!doc.is_finished(), "expected a live stream");
+    if !doc.pending_source().is_empty() {
+        return;
+    }
+
+    let mut one_shot = build_stream(custom, limits, tail_repair);
+    one_shot
+        .push(doc.source())
+        .expect("one-shot push must succeed");
+    if !one_shot.document().pending_source().is_empty() {
+        one_shot.flush().expect("one-shot flush must succeed");
+    }
+    assert!(one_shot.document().pending_source().is_empty());
+    assert_document_invariants(doc);
+    assert_document_invariants(one_shot.document());
+    assert_eq!(
+        normalize_document(doc),
+        normalize_document(one_shot.document()),
+        "live projection diverged for prefix {:?}",
+        doc.source(),
+    );
 }
 
 /// Run `chunks` through a fresh [`MdStream`] and verify structural invariants at every step.
@@ -184,14 +247,7 @@ pub fn run_schedule(
     tail_repair: Option<TailRepairOptions>,
     flush_every: Option<usize>,
 ) -> Document {
-    let mut builder = MdStream::builder().limits(limits);
-    for spec in custom_blocks {
-        builder = builder.custom_block(spec.clone());
-    }
-    if let Some(repair) = tail_repair {
-        builder = builder.tail_repair(repair);
-    }
-    let mut stream = builder.build().expect("valid stream builder");
+    let mut stream = build_stream(custom_blocks, limits, tail_repair);
 
     for (idx, chunk) in chunks.iter().enumerate() {
         stream.push(chunk).expect("push must succeed");

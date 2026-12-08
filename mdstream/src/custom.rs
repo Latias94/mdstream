@@ -121,7 +121,7 @@ pub(crate) fn scan_custom_blocks(
         ..CustomScan::default()
     };
     let mut containers = ContainerScanner::default();
-    let mut literals = InlineLiterals::default();
+    let mut literals = MarkdownLiterals::default();
     let mut open = Vec::<OpenCustom>::new();
     let mut metadata_bytes = 0;
     let mut offset = 0;
@@ -142,17 +142,30 @@ pub(crate) fn scan_custom_blocks(
         let opaque = frame.is_some_and(|frame| specs[result.blocks[frame.index].spec_index].opaque);
         let content_start = if opaque {
             line_start
-        } else if literals.html_comment.is_some() {
-            literals.scan_line(source, line_start, line_start + line.len(), &containers);
-            continue;
-        } else if let Some((content, continues_paragraph)) = containers.scan_line(line, complete) {
-            if !continues_paragraph {
-                literals = InlineLiterals::default();
-            }
-            line_start + line.len() - content.len()
         } else {
-            literals = InlineLiterals::default();
-            continue;
+            if literals.consume_html_line(source, line_start, line, &containers) {
+                continue;
+            }
+
+            let Some((content, continues_paragraph)) = containers.scan_line(line, complete) else {
+                literals = MarkdownLiterals::default();
+                continue;
+            };
+            let content_start = line_start + line.len() - content.len();
+            if !continues_paragraph {
+                literals = MarkdownLiterals::default();
+                if let Some(closer) = block_html_closer(content) {
+                    if !block_html_closes(content, closer) {
+                        literals.html = Some(HtmlLiteral {
+                            start: content_start,
+                            depth: containers.container_depth(),
+                            kind: HtmlLiteralKind::Block(closer),
+                        });
+                    }
+                    continue;
+                }
+            }
+            content_start
         };
 
         if literals.backticks == 0 {
@@ -183,11 +196,7 @@ pub(crate) fn scan_custom_blocks(
                         }
                         let closed = complete && opening.inline_body.is_some();
                         let body = opening.inline_body.map_or(offset..source.len(), |body| {
-                            line_start + body.start..if closed {
-                                line_start + body.end
-                            } else {
-                                source.len()
-                            }
+                            line_start + body.start..line_start + body.end
                         });
                         result.blocks.push(CustomBlockMatch {
                             spec_index: opening.spec_index,
@@ -210,14 +219,14 @@ pub(crate) fn scan_custom_blocks(
             }
         }
         if !opaque {
-            literals.scan_line(source, content_start, line_start + line.len(), &containers);
+            literals.scan_inline(source, content_start, line_start + line.len(), &containers);
         }
     }
     result.unclosed_start = open
         .first()
         .map(|frame| result.blocks[frame.index].source.start)
         .into_iter()
-        .chain(literals.html_comment.filter(|_| !finishing))
+        .chain(literals.html.filter(|_| !finishing).map(|html| html.start))
         .min();
     Ok(result)
 }
@@ -474,16 +483,87 @@ fn attribute_value(raw: &str) -> Option<(&str, &str)> {
     (length > 0).then(|| raw.split_at(length))
 }
 
+/// The line content starts after container markers and Markdown indentation.
+pub(super) fn block_html_closer(content: &str) -> Option<&'static str> {
+    if content.starts_with("<!--") {
+        return Some("-->");
+    }
+    let opening = content.strip_prefix('<')?.as_bytes();
+    [
+        ("pre", "</pre>"),
+        ("script", "</script>"),
+        ("style", "</style>"),
+        ("textarea", "</textarea>"),
+    ]
+    .into_iter()
+    .find_map(|(tag, closer)| {
+        let name = opening.get(..tag.len())?;
+        let boundary = matches!(
+            opening.get(tag.len()),
+            None | Some(b'\t'..=b'\r' | b' ' | b'>')
+        );
+        (boundary && name.eq_ignore_ascii_case(tag.as_bytes())).then_some(closer)
+    })
+}
+
+fn block_html_closes(line: &str, closer: &str) -> bool {
+    line.as_bytes()
+        .windows(closer.len())
+        .any(|bytes| bytes.eq_ignore_ascii_case(closer.as_bytes()))
+}
+
+#[derive(Clone, Copy)]
+enum HtmlLiteralKind {
+    Block(&'static str),
+    InlineComment,
+}
+
+#[derive(Clone, Copy)]
+struct HtmlLiteral {
+    start: usize,
+    depth: usize,
+    kind: HtmlLiteralKind,
+}
+
 #[derive(Default)]
-struct InlineLiterals {
-    html_comment: Option<usize>,
+struct MarkdownLiterals {
+    html: Option<HtmlLiteral>,
     backticks: usize,
     last_tick_run: BTreeMap<usize, usize>,
     indexed_until: usize,
 }
 
-impl InlineLiterals {
-    fn scan_line(
+impl MarkdownLiterals {
+    fn consume_html_line(
+        &mut self,
+        source: &str,
+        start: usize,
+        line: &str,
+        containers: &ContainerScanner,
+    ) -> bool {
+        let Some(html) = self.html else {
+            return false;
+        };
+        if !containers.continues_at_depth(line, html.depth) {
+            *self = Self::default();
+            return false;
+        }
+
+        // Content inside an HTML literal must leave the container and fence state untouched.
+        match html.kind {
+            HtmlLiteralKind::Block(closer) => {
+                if block_html_closes(line, closer) {
+                    self.html = None;
+                }
+            }
+            HtmlLiteralKind::InlineComment => {
+                self.scan_inline(source, start, start + line.len(), containers);
+            }
+        }
+        true
+    }
+
+    fn scan_inline(
         &mut self,
         source: &str,
         mut cursor: usize,
@@ -492,11 +572,14 @@ impl InlineLiterals {
     ) {
         while cursor < end {
             let rest = &source[cursor..end];
-            if self.html_comment.is_some() {
+            if self
+                .html
+                .is_some_and(|html| matches!(html.kind, HtmlLiteralKind::InlineComment))
+            {
                 let Some(close) = rest.find("-->") else {
                     return;
                 };
-                self.html_comment = None;
+                self.html = None;
                 cursor += close + 3;
                 continue;
             }
@@ -516,7 +599,11 @@ impl InlineLiterals {
                 }
                 cursor += run;
             } else if self.backticks == 0 && rest.starts_with("<!--") {
-                self.html_comment = Some(cursor);
+                self.html = Some(HtmlLiteral {
+                    start: cursor,
+                    depth: containers.container_depth(),
+                    kind: HtmlLiteralKind::InlineComment,
+                });
                 cursor += 4;
             } else if self.backticks == 0
                 && rest.starts_with('\\')
@@ -576,7 +663,7 @@ impl InlineLiterals {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::LimitKind;
+    use crate::{LimitKind, MdStream, NodeKind};
 
     fn scan(source: &str, finishing: bool) -> CustomScan {
         scan_custom_blocks(
@@ -664,6 +751,86 @@ mod tests {
             &source[result.blocks[0].body.clone()],
             "```\n</thinking>\n```\n"
         );
+    }
+
+    #[test]
+    fn custom_directives_respect_raw_html_and_container_exits() {
+        for (source, expected_custom_roots) in [
+            ("<pre>\n\n:::note\nx\n:::\n</pre>\n", 0),
+            ("> <!--\n\n:::note\nx\n:::\n", 1),
+            ("> <pre>\n\n:::note\nx\n:::\n", 1),
+            ("> paragraph\n<pre>\n\n:::note\nx\n:::\n</pre>\n", 0),
+            ("> text <!--\n\n:::note\nx\n:::\n", 1),
+        ] {
+            let mut stream = MdStream::builder()
+                .custom_block(CustomBlockSpec::directive("note"))
+                .build()
+                .unwrap();
+            stream.push(source).unwrap();
+            for finishing in [false, true] {
+                if finishing {
+                    stream.finish().unwrap();
+                }
+                let doc = stream.document();
+                let count = doc
+                    .roots()
+                    .iter()
+                    .filter_map(|&id| doc.node(id))
+                    .filter(|node| matches!(&node.kind, NodeKind::Custom { name, .. } if name == "note"))
+                    .count();
+                assert_eq!(
+                    count, expected_custom_roots,
+                    "{source:?}, finishing={finishing}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn raw_html_uses_its_matching_closer_and_ignores_markdown_in_its_body() {
+        for (opening, closing) in [
+            ("<pre>", "</PRE>"),
+            ("<ScRiPt type=text/plain>", "</script>"),
+            ("<STYLE>", "</sTyLe>"),
+            ("<textarea>", "</TEXTAREA>"),
+        ] {
+            let body = format!("{opening}\n\n</div>\n\n:::note\nhidden\n:::\n~~~\n");
+            let pending = scan(&body, false);
+            assert!(pending.blocks.is_empty(), "{opening}");
+            assert_eq!(pending.unclosed_start, Some(0), "{opening}");
+
+            let source = format!("{body}{closing}\n\n:::note\nvisible\n:::\n");
+            let result = scan(&source, false);
+            assert_eq!(result.unclosed_start, None, "{opening}");
+            assert_eq!(result.roots, [0], "{opening}");
+            assert_eq!(&source[result.blocks[0].body.clone()], "visible\n");
+        }
+    }
+
+    #[test]
+    fn provisional_inline_custom_block_displays_only_its_parsed_body() {
+        let source = "<x>正文</x>";
+        let pending = scan(source, false);
+        assert_eq!(pending.unclosed_start, Some(0));
+        assert_eq!(pending.roots, [0]);
+        assert_eq!(pending.blocks[0].body, 3..9);
+        assert!(!pending.blocks[0].closed);
+
+        let mut stream = MdStream::builder()
+            .custom_block(CustomBlockSpec::tag("x").opaque(true))
+            .build()
+            .unwrap();
+        stream.push(source).unwrap();
+        for finishing in [false, true] {
+            if finishing {
+                stream.finish().unwrap();
+            }
+            let doc = stream.document();
+            let id = doc.roots()[0];
+            assert_eq!(doc.display_text(id).as_deref(), Some("正文"));
+            assert_eq!(doc.collect_plain_text(id), "正文");
+            assert_eq!(doc.node(id).unwrap().is_closed(), finishing);
+        }
     }
 
     #[test]

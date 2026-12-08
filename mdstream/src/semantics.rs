@@ -16,8 +16,9 @@ use crate::{
         scan_custom_blocks,
     },
     frontier::{
-        FastPathPlan, FrontierState, RootSummary, analyze_freeze, fenced_code_is_explicitly_closed,
-        is_commonmark_blank_line, next_checkpoint_after, should_compile_now, try_fast_path,
+        FastPathCache, FastPathPlan, FrontierState, RootSummary, analyze_freeze,
+        fenced_code_is_explicitly_closed, is_commonmark_blank_line, next_checkpoint_after,
+        should_compile_now, try_fast_path,
     },
     repair::{
         PENDING_IMAGE_SENTINEL, PENDING_LINK_SENTINEL, RepairedTail, TailRepairOptions,
@@ -32,7 +33,12 @@ pub(crate) struct CompilerEngine {
     tail_repair: Option<TailRepairOptions>,
     frontier: FrontierState,
     pub(crate) metrics: StreamMetrics,
+    frozen_definitions: DefinitionIndex,
+    frozen_definition_bytes: usize,
     definitions: DefinitionIndex,
+    last_compile_repaired: bool,
+    // The next full-source input length that can admit another reference after saturation.
+    next_ref_budget: Option<usize>,
     dependencies: DependencyIndex,
     resources: ResourceIndex,
     next_node_id: u64,
@@ -58,7 +64,11 @@ impl CompilerEngine {
     pub(crate) fn reset(&mut self) {
         self.frontier.reset(&self.limits);
         self.metrics = StreamMetrics::default();
+        self.frozen_definitions = DefinitionIndex::default();
+        self.frozen_definition_bytes = 0;
         self.definitions = DefinitionIndex::default();
+        self.last_compile_repaired = false;
+        self.next_ref_budget = None;
         self.dependencies = DependencyIndex::default();
         self.resources = ResourceIndex::default();
         self.next_node_id = 0;
@@ -72,14 +82,11 @@ impl CompilerEngine {
         prev_len: usize,
         suffix: &str,
     ) -> Result<Update, StreamError> {
-        if doc.projection_cursor == prev_len && !suffix.is_empty() {
-            let plan = try_fast_path(
-                doc,
-                self.frontier.frozen_root_count,
-                prev_len,
-                suffix,
-                &self.custom_blocks,
-            );
+        if self.ref_budget_grew(doc) {
+            return self.compile_frontier(doc, false);
+        }
+        if !self.last_compile_repaired && doc.projection_cursor == prev_len {
+            let plan = try_fast_path(doc, &self.frontier, prev_len, suffix);
             if let Some(plan) = plan.filter(|plan| {
                 self.tail_repair.is_none()
                     || matches!(plan, FastPathPlan::ExtendOpenCodeFence { .. })
@@ -119,6 +126,11 @@ impl CompilerEngine {
 
     pub(crate) fn compile_finish(&mut self, doc: &mut Document) -> Result<Update, StreamError> {
         self.compile_frontier(doc, true)
+    }
+
+    fn ref_budget_grew(&self, doc: &Document) -> bool {
+        self.next_ref_budget
+            .is_some_and(|next| doc.source.len() >= next)
     }
 
     fn apply_append(
@@ -178,6 +190,7 @@ impl CompilerEngine {
             node.input_revision = advance(&mut self.next_input_revision);
             changed_nodes.push(ancestor);
         }
+        self.frontier.fast_path.advance(&doc.source[range.clone()]);
         doc.projection_cursor = doc.source.len();
         self.metadata_bytes = metadata_bytes;
         self.metrics.fast_path_hits += 1;
@@ -204,72 +217,84 @@ impl CompilerEngine {
         doc: &mut Document,
         finishing: bool,
     ) -> Result<Update, StreamError> {
-        let (base, replace_start, context) = if finishing {
-            (0, 0, CustomStartContext::DocumentStart)
-        } else {
-            (
-                self.frontier.frozen_offset.min(doc.source.len()),
-                self.frontier.frozen_root_count,
-                self.frontier.custom_start_context,
-            )
-        };
-        let mut definitions = self.definitions.before(base);
-        let mut work = Compilation::new(self, doc, finishing);
-        let mut draft = work.project(base..doc.source.len(), context, &mut definitions, true)?;
+        if finishing || self.ref_budget_grew(doc) {
+            return self.compile_full(doc, finishing, self.metrics);
+        }
+        let base = self.frontier.frozen_offset.min(doc.source.len());
+        let replace_start = self.frontier.frozen_root_count;
+        let context = self.frontier.custom_start_context;
+        let mut definitions = Definitions::new(&self.frozen_definitions);
+        let mut work = Compilation::new(self, doc, false);
+        let draft = work.project(base..doc.source.len(), context, &mut definitions, true)?;
+        if base > 0
+            && work
+                .next_ref_budget
+                .is_some_and(|next| doc.source.len() >= next)
+        {
+            return self.compile_full(doc, false, work.metrics);
+        }
         let mut corrections = BTreeMap::new();
-        if !finishing {
-            for id in self.affected_roots(doc, &definitions) {
-                let mut range = doc.nodes[&id].source.clone();
-                let preceding = &doc.source[..range.start];
-                let line_start = preceding.rfind('\n').map_or(0, |lf| lf + 1);
-                if is_commonmark_blank_line(&preceding[line_start..]) {
-                    range.start = line_start;
-                }
-                let start = custom_start_context_at(
-                    &doc.source,
-                    CustomStartContext::DocumentStart,
-                    range.start,
-                );
-                let mut correction = work.project(range, start, &mut definitions, false)?;
-                if correction.roots.len() != 1
-                    || !compatible(&doc.nodes[&id].kind, &correction.roots[0].node.kind)
-                    || correction.roots[0].node.source != doc.nodes[&id].source
-                {
-                    // A root whose block context cannot be reconstructed from its own range
-                    // requires the surrounding Markdown, including any invisible definitions.
-                    let metrics = work.metrics;
-                    work = Compilation::new(self, doc, false);
-                    work.metrics = metrics;
-                    work.metrics.semantic_correction_passes += 1;
-                    definitions = DefinitionIndex::default();
-                    draft = work.project(
-                        0..doc.source.len(),
-                        CustomStartContext::DocumentStart,
-                        &mut definitions,
-                        true,
-                    )?;
-                    return self.commit_projection(
-                        doc,
-                        work.into_parts(),
-                        definitions,
-                        draft,
-                        BTreeMap::new(),
-                        0,
-                    );
-                }
-                corrections.insert(id, correction.roots.pop().expect("one corrected root"));
+        for id in self.affected_roots(doc, &definitions.frontier) {
+            let mut range = doc.nodes[&id].source.clone();
+            let preceding = &doc.source[..range.start];
+            let line_start = preceding.rfind('\n').map_or(0, |lf| lf + 1);
+            if is_commonmark_blank_line(&preceding[line_start..]) {
+                range.start = line_start;
             }
-            if !corrections.is_empty() {
-                work.metrics.semantic_correction_passes += 1;
+            let start = custom_start_context_at(
+                &doc.source,
+                CustomStartContext::DocumentStart,
+                range.start,
+            );
+            let mut correction = work.project(range, start, &mut definitions, false)?;
+            if correction.roots.len() != 1
+                || !compatible(&doc.nodes[&id].kind, &correction.roots[0].node.kind)
+                || correction.roots[0].node.source != doc.nodes[&id].source
+            {
+                // An isolated root may need invisible definitions or surrounding block context.
+                return self.compile_full(doc, false, work.metrics);
             }
+            corrections.insert(id, correction.roots.pop().expect("one corrected root"));
+        }
+        if !corrections.is_empty() {
+            work.metrics.semantic_correction_passes += 1;
         }
         self.commit_projection(
             doc,
             work.into_parts(),
-            definitions,
+            definitions.frontier,
             draft,
             corrections,
             replace_start,
+        )
+    }
+
+    fn compile_full(
+        &mut self,
+        doc: &mut Document,
+        finishing: bool,
+        metrics: StreamMetrics,
+    ) -> Result<Update, StreamError> {
+        let empty = DefinitionIndex::default();
+        let mut definitions = Definitions::new(&empty);
+        let mut work = Compilation::new(self, doc, finishing);
+        work.metrics = metrics;
+        if !finishing {
+            work.metrics.semantic_correction_passes += 1;
+        }
+        let draft = work.project(
+            0..doc.source.len(),
+            CustomStartContext::DocumentStart,
+            &mut definitions,
+            true,
+        )?;
+        self.commit_projection(
+            doc,
+            work.into_parts(),
+            definitions.frontier,
+            draft,
+            BTreeMap::new(),
+            0,
         )
     }
 
@@ -320,7 +345,7 @@ impl CompilerEngine {
         &mut self,
         doc: &mut Document,
         compilation: CompilationResult,
-        definitions: DefinitionIndex,
+        mut definitions: DefinitionIndex,
         draft: Projection,
         corrections: BTreeMap<NodeId, DraftRoot>,
         replace_start: usize,
@@ -329,7 +354,20 @@ impl CompilerEngine {
             resources,
             metrics,
             finishing,
+            repaired,
+            next_ref_budget,
         } = compilation;
+        let full_projection = draft.base == 0;
+        let frozen_definition_bytes = if full_projection {
+            0
+        } else {
+            self.frozen_definition_bytes
+        };
+        let frozen_definition_count = if full_projection {
+            0
+        } else {
+            self.frozen_definitions.len()
+        };
         let summaries: Vec<_> = draft.roots.iter().map(|root| root.node.summary()).collect();
         let freeze = analyze_freeze(
             &doc.source[draft.base..],
@@ -344,6 +382,7 @@ impl CompilerEngine {
             frozen_root_count: replace_start + freeze.stable_draft_roots,
             frozen_offset: freeze.next_frozen_offset,
             custom_start_context: freeze.next_custom_context,
+            fast_path: FastPathCache::default(),
             next_checkpoint_bytes: next_checkpoint_after(
                 doc.source.len() - freeze.next_frozen_offset,
                 &self.limits,
@@ -389,7 +428,7 @@ impl CompilerEngine {
         check_limit(
             LimitKind::Definitions,
             self.limits.max_definitions,
-            definitions.len(),
+            frozen_definition_count + definitions.len(),
         )?;
         let edge_count = self.dependencies.count_after(&dependencies);
         check_limit(
@@ -399,10 +438,12 @@ impl CompilerEngine {
         )?;
         let resource_patch = resources.reconcile(doc, &self.resources, patch.resource_deltas);
         let metadata_bytes = self.metadata_bytes
+            - self.frozen_definition_bytes
             - self.definitions.metadata_bytes()
             - patch.metadata_removed
             - resource_patch.metadata_removed;
         let metadata_bytes = metadata_bytes
+            .saturating_add(frozen_definition_bytes)
             .saturating_add(definitions.metadata_bytes())
             .saturating_add(patch.metadata_added)
             .saturating_add(resource_patch.metadata_added);
@@ -423,13 +464,31 @@ impl CompilerEngine {
         }
         let resources_changed = resource_patch.apply(doc, &mut self.resources);
         self.dependencies.apply(dependencies, edge_count);
+        if full_projection {
+            self.frozen_definitions = DefinitionIndex::default();
+            self.frozen_definition_bytes = 0;
+        }
+        self.frozen_definition_bytes +=
+            definitions.freeze_before(freeze.next_frozen_offset, &mut self.frozen_definitions);
         self.definitions = definitions;
+        self.last_compile_repaired = repaired;
+        self.next_ref_budget = if full_projection {
+            next_ref_budget
+        } else {
+            self.next_ref_budget
+                .into_iter()
+                .chain(next_ref_budget)
+                .min()
+        };
         self.metadata_bytes = metadata_bytes;
         self.next_node_id = patch.next_node_id;
         self.next_input_revision = patch.next_input_revision;
         self.metrics = metrics;
         self.frontier = frontier;
         doc.projection_cursor = doc.source.len();
+        if !finishing {
+            self.frontier.fast_path = FastPathCache::from_projection(doc, &self.custom_blocks);
+        }
         doc.finished = finishing;
         self.update_projection_metrics(doc);
 
@@ -509,21 +568,25 @@ struct DefinitionIndex {
 }
 
 impl DefinitionIndex {
-    fn before(&self, base: usize) -> Self {
-        Self {
-            links: self
-                .links
-                .iter()
-                .filter(|(_, def)| def.source.start < base)
-                .map(|(label, def)| (label.clone(), def.clone()))
-                .collect(),
-            footnotes: self
-                .footnotes
-                .iter()
-                .filter(|(_, range)| range.start < base)
-                .map(|(label, range)| (label.clone(), range.clone()))
-                .collect(),
-        }
+    fn freeze_before(&mut self, base: usize, frozen: &mut Self) -> usize {
+        let mut bytes = 0;
+        self.links.retain(|label, def| {
+            if def.source.start >= base {
+                return true;
+            }
+            bytes += label.len() + def.destination.len() + string_bytes(&def.title);
+            frozen.links.insert(label.clone(), def.clone());
+            false
+        });
+        self.footnotes.retain(|label, range| {
+            if range.start >= base {
+                return true;
+            }
+            bytes += label.len();
+            frozen.footnotes.insert(label.clone(), range.clone());
+            false
+        });
+        bytes
     }
 
     fn insert_link(&mut self, label: String, definition: LinkDefinition) {
@@ -556,6 +619,46 @@ impl DefinitionIndex {
             .map(|(label, def)| label.len() + def.destination.len() + string_bytes(&def.title))
             .chain(self.footnotes.keys().map(String::len))
             .sum()
+    }
+}
+
+struct Definitions<'a> {
+    frozen: &'a DefinitionIndex,
+    frontier: DefinitionIndex,
+}
+
+impl<'a> Definitions<'a> {
+    fn new(frozen: &'a DefinitionIndex) -> Self {
+        Self {
+            frozen,
+            frontier: DefinitionIndex::default(),
+        }
+    }
+
+    fn link(&self, label: &str) -> Option<&LinkDefinition> {
+        self.frozen
+            .links
+            .get(label)
+            .or_else(|| self.frontier.links.get(label))
+    }
+
+    fn footnote(&self, label: &str) -> Option<&Range<usize>> {
+        self.frozen
+            .footnotes
+            .get(label)
+            .or_else(|| self.frontier.footnotes.get(label))
+    }
+
+    fn insert_link(&mut self, label: String, definition: LinkDefinition) {
+        if !self.frozen.links.contains_key(&label) {
+            self.frontier.insert_link(label, definition);
+        }
+    }
+
+    fn insert_footnote(&mut self, label: String, definition: Range<usize>) {
+        if !self.frozen.footnotes.contains_key(&label) {
+            self.frontier.insert_footnote(label, definition);
+        }
     }
 }
 
@@ -820,6 +923,10 @@ struct DraftNode {
 }
 
 impl DraftNode {
+    fn subtree_size(&self) -> usize {
+        1 + self.children.iter().map(Self::subtree_size).sum::<usize>()
+    }
+
     fn new(kind: NodeKind, source: Range<usize>) -> Self {
         Self {
             kind,
@@ -897,6 +1004,9 @@ struct Compilation<'a> {
     engine: &'a CompilerEngine,
     doc: &'a Document,
     finishing: bool,
+    repaired: bool,
+    next_ref_budget: Option<usize>,
+    draft_nodes: usize,
     resources: ResourceDrafts,
     metrics: StreamMetrics,
 }
@@ -905,6 +1015,8 @@ struct CompilationResult {
     resources: ResourceDrafts,
     metrics: StreamMetrics,
     finishing: bool,
+    repaired: bool,
+    next_ref_budget: Option<usize>,
 }
 
 impl<'a> Compilation<'a> {
@@ -913,6 +1025,9 @@ impl<'a> Compilation<'a> {
             engine,
             doc,
             finishing,
+            repaired: false,
+            next_ref_budget: None,
+            draft_nodes: 0,
             metrics: engine.metrics,
             resources: ResourceDrafts {
                 next_id: engine.resources.next_id,
@@ -926,12 +1041,23 @@ impl<'a> Compilation<'a> {
             resources: self.resources,
             metrics: self.metrics,
             finishing: self.finishing,
+            repaired: self.repaired,
+            next_ref_budget: self.next_ref_budget,
         }
     }
 
     fn record_parse(&mut self, bytes: usize) {
         self.metrics.parse_passes += 1;
         self.metrics.parsed_source_bytes += bytes as u64;
+    }
+
+    fn count_draft_nodes(&mut self, count: usize) -> Result<(), StreamError> {
+        self.draft_nodes = self.draft_nodes.saturating_add(count);
+        check_limit(
+            LimitKind::Nodes,
+            self.engine.limits.max_nodes,
+            self.draft_nodes,
+        )
     }
 
     fn resource(&mut self, key: ResourceKey, kind: ResourceKind) -> ResourceId {
@@ -952,9 +1078,10 @@ impl<'a> Compilation<'a> {
         &mut self,
         range: Range<usize>,
         context: CustomStartContext,
-        definitions: &mut DefinitionIndex,
+        definitions: &mut Definitions<'_>,
         primary: bool,
     ) -> Result<Projection, StreamError> {
+        self.draft_nodes = 0;
         let source = &self.doc.source;
         let mut scan = scan_custom_blocks(
             &source[range.clone()],
@@ -1012,8 +1139,8 @@ impl<'a> Compilation<'a> {
                 DraftRoot { node, dependencies }
             })
             .collect();
-        let earliest_unclaimed_def_start =
-            tail.and_then(|tail| earliest_unclaimed_definition(source, tail, definitions));
+        let earliest_unclaimed_def_start = tail
+            .and_then(|tail| earliest_unclaimed_definition(source, tail, &definitions.frontier));
         Ok(Projection {
             roots,
             base: range.start,
@@ -1023,7 +1150,7 @@ impl<'a> Compilation<'a> {
         })
     }
 
-    fn discover_parts(&mut self, parts: &[Part], definitions: &mut DefinitionIndex) {
+    fn discover_parts(&mut self, parts: &[Part], definitions: &mut Definitions<'_>) {
         for part in parts {
             match part {
                 Part::Markdown(range) => {
@@ -1039,7 +1166,7 @@ impl<'a> Compilation<'a> {
     fn discover_markdown(
         &mut self,
         range: Range<usize>,
-        definitions: &mut DefinitionIndex,
+        definitions: &mut Definitions<'_>,
     ) -> Vec<(String, LinkDefinition)> {
         let raw = &self.doc.source[range.clone()];
         self.record_parse(raw.len());
@@ -1061,7 +1188,7 @@ impl<'a> Compilation<'a> {
         &mut self,
         parts: Vec<Part>,
         scan: &CustomScan,
-        definitions: &mut DefinitionIndex,
+        definitions: &mut Definitions<'_>,
         repair: Option<&(usize, RepairedTail)>,
         hits: &mut Vec<(usize, Dependency)>,
         primary: bool,
@@ -1084,7 +1211,9 @@ impl<'a> Compilation<'a> {
                 Part::Custom { index, body } => {
                     let block = &scan.blocks[index];
                     let spec = &self.engine.custom_blocks[block.spec_index];
+                    self.count_draft_nodes(1)?;
                     let children = if spec.opaque && !block.body.is_empty() {
+                        self.count_draft_nodes(1)?;
                         vec![DraftNode::new(
                             NodeKind::Text {
                                 text: SemanticText::Source,
@@ -1115,13 +1244,14 @@ impl<'a> Compilation<'a> {
         &mut self,
         range: Range<usize>,
         repaired: Option<&RepairedTail>,
-        definitions: &mut DefinitionIndex,
+        definitions: &mut Definitions<'_>,
         hits: &mut Vec<(usize, Dependency)>,
         primary: bool,
     ) -> Result<Vec<DraftNode>, StreamError> {
         let source = &self.doc.source;
         let raw = &source[range.clone()];
         let repaired = repaired.filter(|tail| tail.text != raw);
+        self.repaired |= repaired.is_some();
         let canonical_links = repaired.map(|_| self.discover_markdown(range.clone(), definitions));
         if let Some(links) = &canonical_links {
             for (label, definition) in links {
@@ -1152,7 +1282,7 @@ impl<'a> Compilation<'a> {
                 return None;
             }
             let label = normalize_label(&broken.reference);
-            let target = known.links.get(&label);
+            let target = known.link(&label);
             let pair = target.map(|def| {
                 (
                     def.destination.clone().into(),
@@ -1170,6 +1300,7 @@ impl<'a> Compilation<'a> {
         links.sort_unstable_by_key(|(_, definition)| definition.source.start);
         let mut lower = Lowering::default();
         let may_have_footnotes = raw.contains("[^");
+        let mut expanded_bytes = 0usize;
         for (event, mut span) in parser.into_offset_iter() {
             if span.start < prefix_len {
                 continue;
@@ -1180,8 +1311,30 @@ impl<'a> Compilation<'a> {
                 span.end += 2;
             }
             let mapped = input.map(span.clone());
+            if let Event::Start(
+                Tag::Link {
+                    link_type,
+                    dest_url,
+                    title,
+                    ..
+                }
+                | Tag::Image {
+                    link_type,
+                    dest_url,
+                    title,
+                    ..
+                },
+            ) = &event
+            {
+                if is_reference_link(*link_type) {
+                    expanded_bytes = expanded_bytes.saturating_add(dest_url.len() + title.len());
+                }
+            }
             if let Some(dep) = event_dependency(&event) {
                 hits.push((mapped.start, dep));
+            }
+            if may_have_footnotes && matches!(event, Event::Start(Tag::TableCell)) {
+                lower.table_cells.push(mapped.clone());
             }
             if may_have_footnotes && protected_footnote_context(&event) {
                 let end = if matches!(event, Event::Start(Tag::FootnoteDefinition(_))) {
@@ -1197,12 +1350,18 @@ impl<'a> Compilation<'a> {
             match event {
                 Event::Text(text) => lower.text(text.as_ref(), mapped),
                 event => {
-                    lower.flush_text(source);
+                    self.count_draft_nodes(lower.flush_text(source))?;
                     self.lower_event(event, span, mapped, &input, known, &mut lower)?;
                 }
             }
         }
-        lower.flush_text(source);
+        self.count_draft_nodes(lower.flush_text(source))?;
+        // Pulldown stops looking up references once expanded destinations/titles exhaust its
+        // input-sized budget. The next reference can resolve only once that cost is covered.
+        if expanded_bytes >= text.len().max(100_000) {
+            let next = expanded_bytes.saturating_add(1);
+            self.next_ref_budget = self.next_ref_budget.into_iter().chain(Some(next)).min();
+        }
         hits.extend(callback_hits);
         lower
             .footnote_literals
@@ -1213,7 +1372,15 @@ impl<'a> Compilation<'a> {
                 .footnote_literals
                 .partition_point(|span| span.start <= offset);
             if index == 0 || !lower.footnote_literals[index - 1].contains(&offset) {
-                hits.push((offset, Dependency::Footnote(normalize_label(label))));
+                let cell = lower
+                    .table_cells
+                    .partition_point(|span| span.start <= offset);
+                let label = if cell > 0 && lower.table_cells[cell - 1].contains(&offset) {
+                    normalize_table_footnote(label)
+                } else {
+                    normalize_label(label)
+                };
+                hits.push((offset, Dependency::Footnote(label)));
             }
         }
         if primary && repaired.is_none() {
@@ -1224,11 +1391,11 @@ impl<'a> Compilation<'a> {
         let mut citations = Vec::new();
         for (label, definition) in links {
             let wins = definitions
-                .links
-                .get(&label)
+                .link(&label)
                 .is_none_or(|old| definition.source.start <= old.source.start);
             if wins {
                 if let Some(key) = parse_citation_key(&label) {
+                    self.count_draft_nodes(1)?;
                     let resource = self.resource(
                         ResourceKey::Definition(Dependency::Link(label.clone())),
                         ResourceKind::Citation {
@@ -1264,12 +1431,18 @@ impl<'a> Compilation<'a> {
         span: Range<usize>,
         mapped: Range<usize>,
         input: &MarkdownInput<'_>,
-        known: &DefinitionIndex,
+        known: &Definitions<'_>,
         lower: &mut Lowering,
     ) -> Result<(), StreamError> {
         let source = &self.doc.source;
         let node = match event {
             Event::Start(tag) => {
+                if lower.image_depth == 0 {
+                    self.count_draft_nodes(1)?;
+                }
+                if matches!(tag, Tag::Image { .. }) {
+                    lower.image_depth += 1;
+                }
                 check_limit(
                     LimitKind::Depth,
                     self.engine.limits.max_depth,
@@ -1295,7 +1468,25 @@ impl<'a> Compilation<'a> {
                 if matches!(frame.node.kind, NodeKind::BlockQuote { .. }) {
                     lower.quote_depth -= 1;
                 }
-                frame.finish(source, lower.quote_depth)
+                let image = matches!(frame.node.kind, NodeKind::Image { .. });
+                if image {
+                    lower.image_depth -= 1;
+                }
+                if matches!(
+                    frame.node.kind,
+                    NodeKind::TableHead | NodeKind::Table { .. }
+                ) {
+                    self.count_draft_nodes(1)?;
+                }
+                let node = frame.finish(source, lower.quote_depth);
+                if image && lower.image_depth == 0 {
+                    // Alts without links discard their draft children. Charge only retained nodes.
+                    self.count_draft_nodes(
+                        node.children.iter().map(DraftNode::subtree_size).sum(),
+                    )?;
+                }
+                lower.push(node);
+                return Ok(());
             }
             Event::Code(text) => {
                 let raw = &input.text[span.clone()];
@@ -1361,6 +1552,9 @@ impl<'a> Compilation<'a> {
             }
             Event::Text(_) => unreachable!("text runs are handled before lowering events"),
         };
+        if lower.image_depth == 0 {
+            self.count_draft_nodes(1)?;
+        }
         lower.push(node);
         Ok(())
     }
@@ -1371,7 +1565,7 @@ impl<'a> Compilation<'a> {
         span: &Range<usize>,
         mapped: &Range<usize>,
         input: &MarkdownInput<'_>,
-        known: &DefinitionIndex,
+        known: &Definitions<'_>,
         lower: &Lowering,
     ) -> (NodeKind, bool) {
         let mut closed = !matches!(tag, Tag::Emphasis | Tag::Strong | Tag::Strikethrough)
@@ -1402,6 +1596,10 @@ impl<'a> Compilation<'a> {
                         closed = fenced_code_is_explicitly_closed(
                             &self.doc.source,
                             mapped.clone(),
+                            lower
+                                .stack
+                                .iter()
+                                .map(|frame| (&frame.node.kind, frame.node.source.start)),
                             marker,
                             length,
                             self.finishing,
@@ -1472,7 +1670,7 @@ impl<'a> Compilation<'a> {
         span: &Range<usize>,
         mapped: &Range<usize>,
         input: &MarkdownInput<'_>,
-        known: &DefinitionIndex,
+        known: &Definitions<'_>,
     ) -> NodeKind {
         let image = matches!(tag, Tag::Image { .. });
         let (link_type, url, title, label) = match tag {
@@ -1507,7 +1705,7 @@ impl<'a> Compilation<'a> {
         } else {
             let earlier = reference_label
                 .as_ref()
-                .and_then(|label| known.links.get(label))
+                .and_then(|label| known.link(label))
                 .filter(|def| def.source.start < input.base);
             let (destination, title) = earlier.map_or_else(
                 || (url.into_string(), non_empty(title.as_ref())),
@@ -1602,11 +1800,14 @@ impl MarkdownInput<'_> {
     }
 
     fn has_synthetic_suffix(&self, span: &Range<usize>) -> bool {
-        self.repaired
-            .and_then(|tail| tail.segments.last())
-            .is_some_and(|last| {
-                last.raw.is_empty() && span.end - self.prefix_len > last.repaired.start
+        self.repaired.is_some_and(|tail| {
+            let end = span.end - self.prefix_len;
+            tail.segments.iter().any(|segment| {
+                segment.raw.is_empty()
+                    && segment.repaired.start < end
+                    && end <= segment.repaired.end
             })
+        })
     }
 }
 
@@ -1702,25 +1903,41 @@ fn footnote_mentions(raw: &str) -> impl Iterator<Item = (usize, &str)> {
     })
 }
 
+fn normalize_table_footnote(label: &str) -> String {
+    if label.contains("\\|") {
+        normalize_label(&label.replace("\\|", "|"))
+    } else {
+        normalize_label(label)
+    }
+}
+
 fn footnote_preamble(
     markdown: &str,
     range: &Range<usize>,
-    definitions: &DefinitionIndex,
+    definitions: &Definitions<'_>,
 ) -> String {
     let mut prefix = String::new();
     let mut included = BTreeSet::new();
-    if !definitions.footnotes.is_empty() {
+    if !definitions.frozen.footnotes.is_empty() || !definitions.frontier.footnotes.is_empty() {
         for (_, raw_label) in footnote_mentions(markdown) {
             let label = normalize_label(raw_label);
-            if definitions
-                .footnotes
-                .get(&label)
-                .is_some_and(|def| !range.contains(&def.start))
-                && included.insert(label)
-            {
-                prefix.push_str("[^");
-                prefix.push_str(raw_label);
-                prefix.push_str("]:\n\n");
+            let pipe_label = raw_label
+                .contains("\\|")
+                .then(|| normalize_table_footnote(raw_label));
+            // Before parsing, a mention may belong to prose or to a table cell. Make either
+            // matching definition available and let pulldown choose using the inline context.
+            let ordinary = std::iter::once((label.as_str(), raw_label));
+            let table = pipe_label.as_deref().map(|label| (label, label));
+            for (key, spelling) in ordinary.chain(table) {
+                if definitions
+                    .footnote(key)
+                    .is_some_and(|def| !range.contains(&def.start))
+                    && included.insert(key.to_owned())
+                {
+                    prefix.push_str("[^");
+                    prefix.push_str(spelling);
+                    prefix.push_str("]:\n\n");
+                }
             }
         }
     }
@@ -1754,12 +1971,15 @@ fn protected_footnote_context(event: &Event<'_>) -> bool {
     )
 }
 
-fn reference_label(link_type: LinkType, label: &str) -> Option<String> {
+fn is_reference_link(link_type: LinkType) -> bool {
     matches!(
         link_style(link_type),
         LinkStyle::Reference | LinkStyle::Collapsed | LinkStyle::Shortcut
     )
-    .then(|| normalize_label(label))
+}
+
+fn reference_label(link_type: LinkType, label: &str) -> Option<String> {
+    is_reference_link(link_type).then(|| normalize_label(label))
 }
 
 fn link_style(link_type: LinkType) -> LinkStyle {
@@ -1801,7 +2021,10 @@ fn is_trailing(source: &str, end: usize) -> bool {
 }
 
 fn semantic_text(source: &str, body: &Range<usize>, text: &str) -> SemanticText {
-    if source.get(body.clone()) == Some(text) {
+    // Keep canonical offsets while applying CommonMark's NUL replacement to display text.
+    if text.as_bytes().contains(&0) {
+        SemanticText::Normalized(text.replace('\0', "\u{fffd}"))
+    } else if source.get(body.clone()) == Some(text) {
         SemanticText::Source
     } else {
         SemanticText::Normalized(text.to_owned())
@@ -1815,7 +2038,9 @@ struct Lowering {
     text: Option<TextRun>,
     footnotes: Vec<(String, Range<usize>)>,
     footnote_literals: Vec<Range<usize>>,
+    table_cells: Vec<Range<usize>>,
     quote_depth: usize,
+    image_depth: usize,
 }
 
 impl Lowering {
@@ -1831,10 +2056,13 @@ impl Lowering {
         TextRun::append(&mut self.text, value, range);
     }
 
-    fn flush_text(&mut self, source: &str) {
+    fn flush_text(&mut self, source: &str) -> usize {
         if let Some(TextRun { value, range }) = self.text.take() {
             let text = semantic_text(source, &range, &value);
             self.push(DraftNode::new(NodeKind::Text { text }, range));
+            usize::from(self.image_depth == 0)
+        } else {
+            0
         }
     }
 
@@ -2296,6 +2524,9 @@ mod tests {
 
     // Exercise the compiler's settled-prefix contract even with the Wave 0 freeze stub.
     fn freeze_before(engine: &mut CompilerEngine, doc: &mut Document, offset: usize) {
+        engine.frozen_definition_bytes += engine
+            .definitions
+            .freeze_before(offset, &mut engine.frozen_definitions);
         engine.frontier.frozen_offset = offset;
         engine.frontier.frozen_root_count = doc
             .blocks()
@@ -2318,7 +2549,12 @@ mod tests {
         let mut engine = CompilerEngine::default();
         let source = " [Maße\t  WORD]: </co&ouml;rd>\n 'two words'\n\n[@@a]: /ordinary\n[@ a]: /ordinary-too\n[@Maße]: /citation\n\n[MASSE word] [@@a] [@ a] [@MASSE]\n";
         append(&mut engine, &mut doc, source);
-        let definition = &engine.definitions.links["masse word"];
+        let definition = engine
+            .frozen_definitions
+            .links
+            .get("masse word")
+            .or_else(|| engine.definitions.links.get("masse word"))
+            .unwrap();
         assert_eq!(
             &source[definition.source.clone()],
             "[Maße\t  WORD]: </co&ouml;rd>\n 'two words'"
@@ -2385,7 +2621,10 @@ mod tests {
                 .reverse
                 .contains_key(&Dependency::Link("draft".to_owned()))
         );
-        assert_eq!(engine.definitions.links.len(), 1);
+        assert_eq!(
+            engine.frozen_definitions.links.len() + engine.definitions.links.len(),
+            1
+        );
     }
 
     #[test]
@@ -2478,7 +2717,7 @@ mod tests {
             .lower_markdown(
                 0..raw.len(),
                 Some(&repaired),
-                &mut DefinitionIndex::default(),
+                &mut Definitions::new(&DefinitionIndex::default()),
                 &mut Vec::new(),
                 true,
             )
@@ -2504,7 +2743,7 @@ mod tests {
             .lower_markdown(
                 0..doc.source.len(),
                 Some(&repaired),
-                &mut DefinitionIndex::default(),
+                &mut Definitions::new(&DefinitionIndex::default()),
                 &mut Vec::new(),
                 true,
             )
@@ -2546,6 +2785,63 @@ mod tests {
         assert_eq!(current.version.get(), reference.version.get() + 2);
         assert_eq!(doc.resources[&resource.id].kind, resource.kind);
         assert_eq!(doc.resources[&resource.id].version, resource.version + 2);
+    }
+
+    #[test]
+    fn frozen_definitions_leave_only_mutable_keys_in_the_frontier_index() {
+        let mut doc = Document::new(1);
+        let mut engine = CompilerEngine::default();
+        let mut prefix = String::new();
+        for i in 0..1_000 {
+            use std::fmt::Write;
+            writeln!(prefix, "[label-{i}]: /first").unwrap();
+        }
+        prefix.push_str("\n[^note]: original\n\n# Witness\n");
+        append(&mut engine, &mut doc, &prefix);
+        assert_eq!(engine.frozen_definitions.links.len(), 1_000);
+        assert_eq!(engine.frozen_definitions.footnotes.len(), 1);
+        assert_eq!(engine.definitions.len(), 0);
+        let frozen_bytes = engine.frozen_definition_bytes;
+        append(
+            &mut engine,
+            &mut doc,
+            "\n[label-1] [^note]\n\n[label-1]: /shadow\n[late]: /late\n",
+        );
+        assert_eq!(engine.frozen_definition_bytes, frozen_bytes);
+        assert_eq!(engine.definitions.len(), 1);
+        assert!(engine.definitions.links.contains_key("late"));
+        assert!(doc.nodes().any(|node| matches!(&node.kind,
+            NodeKind::Link { destination: Some(dest), .. } if dest == "/first"
+        )));
+        assert!(doc.nodes().any(|node| matches!(&node.kind,
+            NodeKind::FootnoteReference { label, .. } if label == "note"
+        )));
+    }
+
+    #[test]
+    fn draft_node_limit_stops_at_the_first_excess_node() {
+        let mut stream = MdStream::builder()
+            .limits(Limits {
+                max_nodes: 4,
+                ..Limits::default()
+            })
+            .build()
+            .unwrap();
+        let before = stream.document().clone();
+        assert_eq!(
+            stream.push(&"# heading\n".repeat(1_000)),
+            Err(StreamError::LimitExceeded {
+                kind: LimitKind::Nodes,
+                limit: 4,
+                actual: 5
+            })
+        );
+        assert_eq!(stream.document(), &before);
+        assert_eq!(stream.metrics().parse_passes, 0);
+
+        stream.push("![alt **with emphasis**](/image)").unwrap();
+        stream.finish().unwrap();
+        assert_eq!(stream.document().nodes().count(), 2);
     }
 
     #[test]

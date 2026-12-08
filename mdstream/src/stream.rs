@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crate::{
     AppendBytesError, CustomBlockSpec, Document, LimitKind, Limits, StreamError, StreamMetrics,
     TailRepairOptions, Update, semantics::CompilerEngine,
@@ -89,19 +91,15 @@ impl MdStream {
         self.compiler.metrics
     }
 
+    /// Append a UTF-8 chunk to the stream.
+    ///
+    /// When newline normalization exceeds the source limit, the error reports the canonical
+    /// byte count at the first character beyond the limit.
     pub fn push(&mut self, chunk: &str) -> Result<Update, StreamError> {
         if self.doc.finished {
             return Err(StreamError::Finished);
         }
-        let (normalized, pending_cr) = self.normalize_chunk(chunk);
-        let projected = self.doc.source.len().saturating_add(normalized.len());
-        if projected > self.compiler.limits.max_source_bytes {
-            return Err(StreamError::LimitExceeded {
-                kind: LimitKind::SourceBytes,
-                limit: self.compiler.limits.max_source_bytes,
-                actual: projected,
-            });
-        }
+        let (normalized, pending_cr) = self.normalize_chunk(chunk)?;
         if normalized.is_empty() {
             self.pending_cr = pending_cr;
             self.compiler.metrics.push_calls += 1;
@@ -198,35 +196,116 @@ impl MdStream {
         }
     }
 
-    fn normalize_chunk(&self, chunk: &str) -> (String, bool) {
+    fn normalize_chunk<'a>(&self, chunk: &'a str) -> Result<(Cow<'a, str>, bool), StreamError> {
         if chunk.is_empty() {
-            return (String::new(), self.pending_cr);
+            return Ok((Cow::Borrowed(chunk), self.pending_cr));
         }
+
+        let source_len = self.doc.source.len();
+        let limit = self.compiler.limits.max_source_bytes;
+        let remaining_budget = limit.saturating_sub(source_len);
+        let exceeded = |added| StreamError::LimitExceeded {
+            kind: LimitKind::SourceBytes,
+            limit,
+            actual: source_len.saturating_add(added),
+        };
         if !self.pending_cr && !chunk.as_bytes().contains(&b'\r') {
-            return (chunk.to_string(), false);
+            if chunk.len() > remaining_budget {
+                return Err(exceeded(chunk.len()));
+            }
+            return Ok((Cow::Borrowed(chunk), false));
         }
-        let mut out = String::with_capacity(chunk.len() + usize::from(self.pending_cr));
+
+        let pending_cr = chunk.ends_with('\r');
+        let chunk = chunk.strip_suffix('\r').unwrap_or(chunk);
+        let chunk = if self.pending_cr {
+            chunk.strip_prefix('\n').unwrap_or(chunk)
+        } else {
+            chunk
+        };
         let mut chars = chunk.chars().peekable();
-        if self.pending_cr {
-            if chars.peek() == Some(&'\n') {
-                chars.next();
+        let normalized_chars =
+            self.pending_cr
+                .then_some('\n')
+                .into_iter()
+                .chain(std::iter::from_fn(move || {
+                    let ch = chars.next()?;
+                    if ch == '\r' {
+                        chars.next_if_eq(&'\n');
+                        Some('\n')
+                    } else {
+                        Some(ch)
+                    }
+                }));
+
+        // Validate the canonical byte count before allocating a normalization buffer.
+        let normalized_len = normalized_chars.clone().try_fold(0, |len, ch| {
+            let len = len + ch.len_utf8();
+            if len > remaining_budget {
+                return Err(exceeded(len));
             }
-            out.push('\n');
-        }
-        while let Some(ch) = chars.next() {
-            if ch == '\r' {
-                if chars.peek() == Some(&'\n') {
-                    chars.next();
-                    out.push('\n');
-                } else if chars.peek().is_none() {
-                    return (out, true);
-                } else {
-                    out.push('\n');
-                }
-            } else {
-                out.push(ch);
-            }
-        }
-        (out, false)
+            Ok(len)
+        })?;
+        let mut out = String::with_capacity(normalized_len);
+        out.extend(normalized_chars);
+        Ok((Cow::Owned(out), pending_cr))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_borrows_chunks_without_cr() {
+        let stream = MdStream::new();
+        let chunk = "Markdown Café\n";
+        let (normalized, pending_cr) = stream.normalize_chunk(chunk).unwrap();
+
+        assert!(matches!(normalized, Cow::Borrowed(text) if text == chunk));
+        assert!(!pending_cr);
+    }
+
+    #[test]
+    fn source_limit_counts_normalized_bytes_across_chunks() {
+        let mut stream = MdStream::builder()
+            .limits(Limits {
+                max_source_bytes: 7,
+                ..Limits::default()
+            })
+            .build()
+            .unwrap();
+        stream.push("é\r\nx\ry\r").unwrap();
+        assert_eq!(stream.document().source(), "é\nx\ny");
+        stream.push("").unwrap();
+        stream.finish().unwrap();
+        assert_eq!(stream.document().source(), "é\nx\ny\n");
+    }
+
+    #[test]
+    fn source_limit_stops_normalization_and_preserves_pending_cr() {
+        let mut stream = MdStream::builder()
+            .limits(Limits {
+                max_source_bytes: 5,
+                ..Limits::default()
+            })
+            .build()
+            .unwrap();
+        stream.push("ab\r").unwrap();
+        let before = stream.document().clone();
+        let metrics = stream.metrics();
+
+        assert_eq!(
+            stream.push("\né界\r\nsuffix"),
+            Err(StreamError::LimitExceeded {
+                kind: LimitKind::SourceBytes,
+                limit: 5,
+                actual: 8,
+            })
+        );
+        assert_eq!(stream.document(), &before);
+        assert_eq!(stream.metrics(), metrics);
+        stream.push("\né").unwrap();
+        assert_eq!(stream.document().source(), "ab\né");
     }
 }

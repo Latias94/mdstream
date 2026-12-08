@@ -1,7 +1,11 @@
-use mdstream::{CustomBlockSpec, Limits, MdStream, NodeKind, Stability, TailRepairOptions};
+use mdstream::{
+    CodeBlockSyntax, CodeFenceMarker, CustomBlockSpec, Document, LimitKind, Limits, MdStream,
+    NodeKind, ResourceKind, SourceMapSegment, Stability, StreamError, TailRepairOptions,
+    repair_markdown_tail,
+};
 use mdstream_conformance::{
-    assert_document_invariants, document_links, load_commonmark_spec, normalize_document,
-    pulldown_oracle_links, run_schedule,
+    assert_document_invariants, assert_live_prefix_matches, document_links, load_commonmark_spec,
+    normalize_document, pulldown_oracle_links, run_schedule,
 };
 
 fn assert_all_single_cuts(markdown: &str, custom: &[CustomBlockSpec]) {
@@ -24,20 +28,27 @@ fn assert_all_single_cuts(markdown: &str, custom: &[CustomBlockSpec]) {
         );
     }
 
-    // Char-by-char with tail repair ON must still converge to exact same final document!
-    let chars: Vec<&str> = markdown
-        .char_indices()
-        .map(|(i, c)| &markdown[i..i + c.len_utf8()])
-        .collect();
-    let repaired = run_schedule(
-        &chars,
-        custom,
-        Limits::default(),
-        Some(TailRepairOptions::default()),
-        Some(4),
-    );
+    let limits = Limits::default();
+    let repair = TailRepairOptions::default();
+    let mut builder = MdStream::builder().tail_repair(repair.clone());
+    for spec in custom {
+        builder = builder.custom_block(spec.clone());
+    }
+    let mut repaired = builder.build().unwrap();
+    for (index, (start, ch)) in markdown.char_indices().enumerate() {
+        repaired
+            .push(&markdown[start..start + ch.len_utf8()])
+            .unwrap();
+        assert_document_invariants(repaired.document());
+        if (index + 1) % 4 == 0 {
+            repaired.flush().unwrap();
+        }
+        assert_live_prefix_matches(&repaired, custom, limits, Some(repair.clone()));
+    }
+    repaired.finish().unwrap();
+    assert_document_invariants(repaired.document());
     assert_eq!(
-        normalize_document(&repaired),
+        normalize_document(repaired.document()),
         expected,
         "char-by-char with tail_repair diverged for input:\n{markdown:?}"
     );
@@ -221,6 +232,7 @@ fn audit_18_p1_and_adversarial_counterexamples() {
     let mut fence_stream = MdStream::new();
     for chunk in ["```\nx\n", "```\n", "\n", "next paragraph", "\n\n"] {
         fence_stream.push(chunk).unwrap();
+        assert_live_prefix_matches(&fence_stream, &[], Limits::default(), None);
     }
     assert!(
         fence_stream
@@ -258,13 +270,420 @@ fn pulldown_global_link_ref_expansion_50_to_80_invariance() {
     }
     prefix.push_str("\n\n# Witness\n\n");
     let tail = "h".repeat(170_000);
-    let full = format!("{prefix}{tail}\n");
 
-    let whole = run_schedule(&[&full], &[], Limits::default(), None, None);
-    let split = run_schedule(&[&prefix, &tail, "\n"], &[], Limits::default(), None, None);
-    assert_eq!(document_links(&split).len(), 80);
-    assert_eq!(document_links(&whole).len(), 80);
-    assert_eq!(normalize_document(&split), normalize_document(&whole));
+    let mut stream = MdStream::new();
+    stream.push(&prefix).unwrap();
+    assert_eq!(document_links(stream.document()).len(), 50);
+    let root = stream.document().roots()[0];
+    assert_eq!(
+        stream.document().node(root).unwrap().stability(),
+        Stability::Stable
+    );
+    stream.push(&tail).unwrap();
+    stream.push("\n").unwrap();
+    if !stream.document().pending_source().is_empty() {
+        stream.flush().unwrap();
+    }
+    assert_live_and_final(&mut stream, &[], Limits::default(), None, |doc| {
+        assert_eq!(
+            document_links(doc).len(),
+            80,
+            "reference expansion after budget growth (finished: {})",
+            doc.is_finished(),
+        );
+    });
+}
+
+fn assert_live_and_final(
+    stream: &mut MdStream,
+    custom: &[CustomBlockSpec],
+    limits: Limits,
+    tail_repair: Option<TailRepairOptions>,
+    check: impl Fn(&Document),
+) {
+    assert!(stream.document().pending_source().is_empty());
+    check(stream.document());
+    assert_live_prefix_matches(stream, custom, limits, tail_repair.clone());
+
+    let whole = run_schedule(
+        &[stream.document().source()],
+        custom,
+        limits,
+        tail_repair,
+        None,
+    );
+    stream.finish().unwrap();
+    let finished = stream.document();
+    assert!(finished.is_finished());
+    assert!(finished.pending_source().is_empty());
+    assert_document_invariants(finished);
+    check(finished);
+    assert_eq!(
+        normalize_document(finished),
+        normalize_document(&whole),
+        "final projection diverged for {:?}",
+        finished.source(),
+    );
+}
+
+#[test]
+fn audit_html_opener_split_across_pushes_changes_block_kind() {
+    let mut stream = MdStream::new();
+    stream.push("<di").unwrap();
+    let update = stream.push("v").unwrap();
+    assert!(update.pending_range.is_empty());
+    assert!(update.text_appends.is_empty());
+    assert_live_and_final(&mut stream, &[], Limits::default(), None, |doc| {
+        assert_eq!(doc.roots().len(), 1);
+        let root = doc.node(doc.roots()[0]).unwrap();
+        assert!(matches!(root.kind, NodeKind::Html { block: true, .. }));
+        assert_eq!(doc.display_text(root.id).as_deref(), Some("<div"));
+    });
+}
+
+#[test]
+fn audit_nul_in_fence_body_is_normalized_during_push() {
+    let mut stream = MdStream::new();
+    stream.push("```\n").unwrap();
+    let update = stream.push("a\0b").unwrap();
+    assert!(update.pending_range.is_empty());
+    assert!(update.text_appends.is_empty());
+    assert_live_and_final(&mut stream, &[], Limits::default(), None, |doc| {
+        let code = doc
+            .nodes()
+            .find(|node| matches!(node.kind, NodeKind::CodeBlock { .. }))
+            .expect("fenced code block");
+        assert_eq!(doc.source(), "```\na\0b");
+        assert_eq!(doc.display_text(code.id).as_deref(), Some("a\u{fffd}b"));
+    });
+}
+
+#[test]
+fn audit_html_fence_marker_does_not_affect_later_list_fence() {
+    let mut stream = MdStream::new();
+    stream
+        .push("<pre>\n~~~\n</pre>\n\n10. item\n\n    ~~~rs\n    x\n    ~~~\n")
+        .unwrap();
+    assert_live_and_final(&mut stream, &[], Limits::default(), None, |doc| {
+        let code = doc
+            .nodes()
+            .find(|node| node.code_language() == Some("rs"))
+            .unwrap();
+        assert!(code.is_closed());
+        assert!(matches!(
+            code.kind,
+            NodeKind::CodeBlock {
+                syntax: CodeBlockSyntax::Fenced {
+                    marker: CodeFenceMarker::Tilde,
+                    length: 3
+                },
+                ..
+            }
+        ));
+        assert_eq!(doc.display_text(code.id).as_deref(), Some("x\n"));
+    });
+}
+
+#[test]
+fn audit_custom_directives_respect_html_container_boundaries() {
+    let custom = [CustomBlockSpec::directive("note")];
+    for (markdown, expect_note) in [
+        ("<pre>\n\n:::note\nx\n:::\n</pre>\n", false),
+        ("> <!--\n\n:::note\nx\n:::\n", true),
+    ] {
+        let mut stream = MdStream::builder()
+            .custom_block(custom[0].clone())
+            .build()
+            .unwrap();
+        stream.push(markdown).unwrap();
+        assert_live_and_final(&mut stream, &custom, Limits::default(), None, |doc| {
+            let note = doc.roots().iter().find_map(|&id| {
+                let node = doc.node(id).unwrap();
+                matches!(&node.kind, NodeKind::Custom { name, .. } if name == "note")
+                    .then_some(node)
+            });
+            assert_eq!(
+                note.is_some(),
+                expect_note,
+                "directive detection for {markdown:?}"
+            );
+            if let Some(note) = note {
+                assert!(note.is_closed());
+                assert_eq!(&doc.source()[note.body.clone()], "x\n");
+            } else {
+                assert_eq!(doc.roots().len(), 1);
+                let root = doc.node(doc.roots()[0]).unwrap();
+                assert!(matches!(root.kind, NodeKind::Html { block: true, .. }));
+                assert_eq!(doc.display_text(root.id).as_deref(), Some(markdown));
+            }
+        });
+    }
+}
+
+#[test]
+fn audit_tail_repair_preserves_open_footnote_fence_text() {
+    let repair = TailRepairOptions::default();
+    let mut stream = MdStream::builder()
+        .tail_repair(repair.clone())
+        .build()
+        .unwrap();
+    let check_code = |doc: &Document, expected| {
+        let code = doc
+            .nodes()
+            .find(|node| matches!(node.kind, NodeKind::CodeBlock { .. }))
+            .unwrap();
+        assert_eq!(doc.display_text(code.id).as_deref(), Some(expected));
+    };
+
+    stream.push("[^n]: ~~~\n    **sample").unwrap();
+    assert!(stream.document().pending_source().is_empty());
+    check_code(stream.document(), "**sample");
+    assert_live_prefix_matches(&stream, &[], Limits::default(), Some(repair.clone()));
+
+    let update = stream.push("z").unwrap();
+    assert!(update.pending_range.is_empty());
+    assert_live_and_final(&mut stream, &[], Limits::default(), Some(repair), |doc| {
+        check_code(doc, "**samplez");
+    });
+}
+
+#[test]
+fn audit_single_line_text_and_code_appends_match_one_shot() {
+    let body = "a".repeat(512);
+    for opener in ["", "```rs\n"] {
+        let mut stream = MdStream::new();
+        stream.push(opener).unwrap();
+        for _ in 0..body.len() {
+            stream.push("a").unwrap();
+        }
+        assert_live_and_final(&mut stream, &[], Limits::default(), None, |doc| {
+            assert_eq!(doc.roots().len(), 1);
+            assert_eq!(doc.collect_plain_text(doc.roots()[0]), body);
+        });
+    }
+}
+
+#[test]
+fn audit_nested_fence_closer_projects_without_flush() {
+    let limits = Limits {
+        immediate_compile_bytes: 0,
+        ..Limits::default()
+    };
+    let mut stream = MdStream::builder().limits(limits).build().unwrap();
+    stream.push("10. item\n\n    > ~~~\n    > x\n").unwrap();
+    let update = stream.push("    > ~~~\n").unwrap();
+    assert!(update.pending_range.is_empty());
+    assert_live_and_final(&mut stream, &[], limits, None, |doc| {
+        let code = doc
+            .nodes()
+            .find(|node| matches!(node.kind, NodeKind::CodeBlock { .. }))
+            .unwrap();
+        assert!(code.is_closed());
+        assert_eq!(doc.display_text(code.id).as_deref(), Some("x\n"));
+    });
+}
+
+#[test]
+fn audit_late_footnote_definition_resolves_escaped_table_label() {
+    let mut stream = MdStream::new();
+    stream
+        .push("| h |\n| --- |\n| [^a\\|b] |\n\n# witness\n")
+        .unwrap();
+    let table_id = stream.document().roots()[0];
+    let table = stream.document().node(table_id).unwrap();
+    assert!(matches!(table.kind, NodeKind::Table { .. }));
+    assert_eq!(table.stability(), Stability::Stable);
+
+    let update = stream.push("\n[^a|b]: note\n").unwrap();
+    assert!(update.pending_range.is_empty());
+    assert_live_and_final(&mut stream, &[], Limits::default(), None, |doc| {
+        assert_eq!(doc.roots()[0], table_id);
+        let resource = doc
+            .nodes()
+            .find_map(|node| match &node.kind {
+                NodeKind::FootnoteReference { label, resource } if label == "a|b" => *resource,
+                _ => None,
+            })
+            .expect("resolved footnote from the table cell");
+        assert_eq!(
+            doc.resource(resource).unwrap().kind,
+            ResourceKind::Footnote {
+                label: "a|b".into()
+            }
+        );
+    });
+}
+
+#[test]
+fn audit_inline_custom_body_excludes_closing_tag_at_eof() {
+    let custom = [CustomBlockSpec::tag("x").opaque(true)];
+    let mut stream = MdStream::builder()
+        .custom_block(custom[0].clone())
+        .build()
+        .unwrap();
+    stream.push("<x>正文</x>").unwrap();
+    assert_live_and_final(&mut stream, &custom, Limits::default(), None, |doc| {
+        assert_eq!(doc.roots().len(), 1);
+        let root = doc.node(doc.roots()[0]).unwrap();
+        assert!(matches!(&root.kind, NodeKind::Custom { name, opaque: true, .. } if name == "x"));
+        assert_eq!(root.body, 3..9);
+        assert_eq!(root.children.len(), 1);
+        assert_eq!(doc.display_text(root.children[0]).as_deref(), Some("正文"));
+    });
+}
+
+#[test]
+fn audit_update_merge_discards_appends_superseded_by_reprojection() {
+    for (suffix, retained) in [("\n---\n", false), (" &amp;", true)] {
+        let mut stream = MdStream::new();
+        stream.push("a").unwrap();
+        let mut merged = stream.push("b").unwrap();
+        assert_eq!(merged.text_appends.len(), 1);
+        let id = merged.text_appends[0].node_id;
+
+        let projected = stream.push(suffix).unwrap();
+        assert!(projected.text_appends.is_empty());
+        if retained {
+            assert!(projected.changed_nodes.contains(&id));
+            assert!(!projected.removed_nodes.contains(&id));
+        } else {
+            assert!(projected.removed_nodes.contains(&id));
+        }
+        merged.merge(projected);
+        assert!(merged.text_appends.is_empty());
+        assert_live_and_final(&mut stream, &[], Limits::default(), None, |doc| {
+            assert_eq!(
+                doc.collect_plain_text(doc.roots()[0]),
+                if retained { "ab &" } else { "ab" }
+            );
+        });
+    }
+}
+
+#[test]
+fn audit_repaired_emphasis_closes_before_trailing_spaces() {
+    let repair = TailRepairOptions::default();
+    let repaired = repair_markdown_tail("**hello ", &repair);
+    assert_eq!(repaired.text, "**hello** ");
+    assert_eq!(
+        repaired.segments,
+        [
+            SourceMapSegment {
+                repaired: 0..7,
+                raw: 0..7
+            },
+            SourceMapSegment {
+                repaired: 7..9,
+                raw: 7..7
+            },
+            SourceMapSegment {
+                repaired: 9..10,
+                raw: 7..8
+            },
+        ]
+    );
+
+    let mut stream = MdStream::builder()
+        .tail_repair(repair.clone())
+        .build()
+        .unwrap();
+    stream.push("**hello").unwrap();
+    stream.push(" ").unwrap();
+    assert_live_and_final(&mut stream, &[], Limits::default(), Some(repair), |doc| {
+        assert_eq!(doc.source(), "**hello ");
+        let strong = doc
+            .nodes()
+            .find(|node| matches!(node.kind, NodeKind::Strong));
+        let plain = doc.collect_plain_text(doc.roots()[0]);
+        if doc.is_finished() {
+            assert!(strong.is_none());
+            assert_eq!(plain.trim_end(), "**hello");
+        } else {
+            let strong = strong.expect("strong emphasis visible while typing");
+            assert_eq!(doc.collect_plain_text(strong.id), "hello");
+            assert_eq!(plain.trim_end(), "hello");
+        }
+    });
+}
+
+#[test]
+fn audit_tail_repair_hides_html_tag_with_quoted_gt() {
+    let repair = TailRepairOptions::default();
+    let raw = "Hello <span title=\"a > b";
+    assert_eq!(repair_markdown_tail(raw, &repair).text, "Hello ");
+    let mut stream = MdStream::builder()
+        .tail_repair(repair.clone())
+        .build()
+        .unwrap();
+    stream.push(raw).unwrap();
+    assert_live_and_final(&mut stream, &[], Limits::default(), Some(repair), |doc| {
+        assert_eq!(doc.source(), raw);
+        let plain = doc.collect_plain_text(doc.roots()[0]);
+        if doc.is_finished() {
+            assert_eq!(plain, raw);
+        } else {
+            assert_eq!(plain.trim_end(), "Hello");
+        }
+    });
+}
+
+#[test]
+fn audit_flushed_loose_list_resolves_frozen_and_late_definitions() {
+    let limits = Limits {
+        immediate_compile_bytes: 16,
+        ..Limits::default()
+    };
+    let mut stream = MdStream::builder().limits(limits).build().unwrap();
+    stream
+        .push("[early]: /first \"Early\"\n\n# Witness\n\n- start [early]\n")
+        .unwrap();
+    for _ in 0..16 {
+        stream.push("\n- next [early] and [late]\n").unwrap();
+    }
+    stream.push("\n[late]: /last \"Late\"\n").unwrap();
+    stream.flush().unwrap();
+    assert_live_and_final(&mut stream, &[], limits, None, |doc| {
+        let list = doc.node(doc.roots()[1]).unwrap();
+        assert!(matches!(list.kind, NodeKind::List { tight: false, .. }));
+        assert_eq!(list.children.len(), 17);
+        let early = ("/first".to_owned(), "Early".to_owned());
+        let late = ("/last".to_owned(), "Late".to_owned());
+        let mut expected = vec![early.clone()];
+        expected.extend((0..16).flat_map(|_| [early.clone(), late.clone()]));
+        assert_eq!(document_links(doc), expected);
+    });
+}
+
+#[test]
+fn audit_source_and_node_limit_rejections_preserve_projection() {
+    let limits = Limits {
+        max_source_bytes: 32,
+        max_nodes: 4,
+        ..Limits::default()
+    };
+    let mut stream = MdStream::builder().limits(limits).build().unwrap();
+    stream.push("# kept\n\n").unwrap();
+    let before = stream.document().clone();
+
+    for (chunk, expected_kind, expected_limit) in [
+        (
+            "abcdefghijklmnopqrstuvwxyz",
+            LimitKind::SourceBytes,
+            limits.max_source_bytes,
+        ),
+        ("# one\n# two\n", LimitKind::Nodes, limits.max_nodes),
+    ] {
+        assert!(matches!(
+            stream.push(chunk),
+            Err(StreamError::LimitExceeded { kind, limit, actual })
+                if kind == expected_kind && limit == expected_limit && actual > limit
+        ));
+        assert_eq!(stream.document(), &before);
+    }
+    assert_live_and_final(&mut stream, &[], limits, None, |doc| {
+        assert_eq!(doc.source(), "# kept\n\n");
+        assert_eq!(doc.collect_plain_text(doc.roots()[0]), "kept");
+    });
 }
 
 #[test]

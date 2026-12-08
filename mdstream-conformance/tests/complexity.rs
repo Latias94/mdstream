@@ -68,6 +68,64 @@ fn streaming_64kb_code_fence_1byte_chunks_uses_fast_path() {
 }
 
 #[test]
+fn streaming_64kb_single_line_paragraph_and_fence_stay_linear() {
+    use std::time::{Duration, Instant};
+
+    for opener in ["", "```rust\n"] {
+        let mut stream = MdStream::new();
+        let initial = format!("{opener}a");
+        stream.push(&initial).unwrap();
+        let before = stream.metrics();
+        let start = Instant::now();
+        for _ in 1..65_536 {
+            assert!(stream.push("a").unwrap().pending_range.is_empty());
+        }
+        let elapsed = start.elapsed();
+        let after = stream.metrics();
+        assert!(after.fast_path_hits - before.fast_path_hits >= 60_000);
+        assert_eq!(before.parse_passes, after.parse_passes);
+        assert_eq!(before.parsed_source_bytes, after.parsed_source_bytes);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "{opener:?} took {elapsed:?}"
+        );
+        let root = stream.document().roots()[0];
+        assert_eq!(
+            stream.document().collect_plain_text(root),
+            "a".repeat(65_536)
+        );
+    }
+}
+
+#[test]
+fn bare_blank_lines_defer_large_loose_lists_until_flush() {
+    let mut stream = MdStream::new();
+    let list = format!("- first\n\n  {}\n", "a".repeat(18_000));
+    stream.push(&list).unwrap();
+    let before = stream.metrics();
+    for _ in 0..600 {
+        stream.push("\n").unwrap();
+    }
+    assert_eq!(stream.metrics().parse_passes, before.parse_passes);
+    assert_eq!(stream.document().pending_range().len(), 600);
+    stream.flush().unwrap();
+    assert!(stream.document().pending_range().is_empty());
+    assert_eq!(stream.metrics().parse_passes, before.parse_passes + 1);
+
+    let mut small = MdStream::builder()
+        .limits(Limits {
+            immediate_compile_bytes: 32,
+            ..Limits::default()
+        })
+        .build()
+        .unwrap();
+    small.push(&format!("- {}\n", "a".repeat(48))).unwrap();
+    let before = small.metrics();
+    assert!(small.push("\n").unwrap().pending_range.is_empty());
+    assert_eq!(small.metrics().parse_passes, before.parse_passes + 1);
+}
+
+#[test]
 fn streaming_16kb_table_stays_bounded_and_converges() {
     let mut rows = vec![
         "| col_a | col_b | col_c |\n".to_string(),

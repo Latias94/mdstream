@@ -441,6 +441,7 @@ impl Update {
 
     /// Merge a subsequent `Update` from the same batch into `self`, preserving cumulative flags
     /// (`roots_changed`, `resources_changed`, `full_reset`) and deduplicating node IDs.
+    /// A later removal or full reprojection supersedes earlier text appends for that node.
     pub fn merge(&mut self, next: Update) {
         if next.full_reset {
             *self = next;
@@ -454,8 +455,9 @@ impl Update {
         let mut removed: BTreeSet<NodeId> = self.removed_nodes.iter().copied().collect();
         let mut changed: BTreeSet<NodeId> = self.changed_nodes.iter().copied().collect();
         let mut roots: BTreeSet<NodeId> = self.changed_roots.iter().copied().collect();
+        let next_changed: BTreeSet<_> = next.changed_nodes.into_iter().collect();
 
-        for id in next.changed_nodes {
+        for &id in &next_changed {
             removed.remove(&id);
             changed.insert(id);
         }
@@ -470,10 +472,77 @@ impl Update {
             }
         }
 
+        if !self.text_appends.is_empty() {
+            let next_appended: BTreeSet<_> = next.text_appends.iter().map(|a| a.node_id).collect();
+            self.text_appends.retain(|append| {
+                let id = &append.node_id;
+                !removed.contains(id) && (!next_changed.contains(id) || next_appended.contains(id))
+            });
+        }
+        self.text_appends.extend(
+            next.text_appends
+                .into_iter()
+                .filter(|append| !removed.contains(&append.node_id)),
+        );
+
         self.changed_nodes = changed.into_iter().collect();
         self.removed_nodes = removed.into_iter().collect();
         self.changed_roots = roots.into_iter().collect();
-        self.text_appends.extend(next.text_appends);
+    }
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+    use crate::MdStream;
+
+    #[test]
+    fn merge_drops_append_to_removed_text_leaf() {
+        let mut stream = MdStream::new();
+        stream.push("a").unwrap();
+        let mut merged = stream.push("b").unwrap();
+        let [append] = merged.text_appends.as_slice() else {
+            panic!("expected one text append");
+        };
+        let leaf = append.node_id;
+
+        merged.merge(stream.push("\n---\n").unwrap());
+
+        assert!(merged.removed_nodes.contains(&leaf));
+        assert!(merged.text_appends.is_empty());
+    }
+
+    #[test]
+    fn merge_keeps_consecutive_appends_until_reprojection() {
+        let mut stream = MdStream::new();
+        stream.push("a").unwrap();
+        let mut merged = stream.push("b").unwrap();
+        let [append] = merged.text_appends.as_slice() else {
+            panic!("expected one text append");
+        };
+        let leaf = append.node_id;
+        merged.merge(stream.push("c").unwrap());
+        assert_eq!(
+            merged.text_appends,
+            [
+                TextAppend {
+                    node_id: leaf,
+                    range: 1..2,
+                },
+                TextAppend {
+                    node_id: leaf,
+                    range: 2..3,
+                },
+            ]
+        );
+
+        let reprojected = stream.push(".").unwrap();
+        assert!(reprojected.changed_nodes.contains(&leaf));
+        assert!(reprojected.text_appends.is_empty());
+        merged.merge(reprojected);
+
+        assert!(merged.changed_nodes.contains(&leaf));
+        assert!(merged.text_appends.is_empty());
     }
 }
 
