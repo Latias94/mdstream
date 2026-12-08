@@ -1,16 +1,20 @@
 [workspace]
 members = [
     "mdstream",
-    "mdstream-bindings-core",
-    "mdstream-conformance",
-    "mdstream-ffi",
-    "mdstream-processors",
-    "mdstream-protocol",
     "mdstream-tokio",
     "mdstream-wasm",
+    "mdstream-conformance",
 ]
-exclude = ["fuzz", "mdstream-merman"]
+exclude = ["fuzz"]
 resolver = "2"
+
+[workspace.package]
+version = "0.4.0"
+edition = "2024"
+rust-version = "1.85"
+authors = ["Mingzhen Zhuang <superfrankie621@gmail.com>"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Latias94/mdstream"
 
 [profile.wasm-size]
 inherits = "release"
