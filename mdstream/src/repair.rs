@@ -1,5 +1,11 @@
 use std::{collections::HashMap, ops::Range};
 
+use crate::container::{
+    Container, ContainerScanner, HORIZONTAL_SPACE, HtmlBlockEnd, LinePrefix, ScanMode,
+    atx_heading_content, horizontal_space, html_literal_end, interrupts_paragraph,
+    is_commonmark_blank_line, is_setext_underline, is_thematic_break, run_len,
+};
+
 /// How [`TailRepairOptions`] renders incomplete Markdown links (`[label](https://par`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -158,8 +164,7 @@ pub fn repair_markdown_tail(raw_tail: &str, options: &TailRepairOptions) -> Repa
         return RepairedTail::identity(raw_tail);
     }
 
-    let mut containers = Vec::new();
-    let mut fence: Option<Fence> = None;
+    let mut scanner = ContainerScanner::default();
     let mut html_block: Option<HtmlBlock> = None;
     let mut inline = InlineScan::default();
     let mut paragraph = false;
@@ -175,28 +180,16 @@ pub fn repair_markdown_tail(raw_tail: &str, options: &TailRepairOptions) -> Repa
             .or_else(|| ending.strip_prefix(['\n', '\r']))
             .unwrap_or(ending);
 
-        let mut prefix = LinePrefix::new(line);
-        let kept = containers
-            .iter()
-            .take_while(|&&container| prefix.continue_in(container))
-            .count();
-        let same_container = kept == containers.len();
-        let (mut indent, mut content) = prefix.content();
+        let Some((prefix, matched)) = scanner.begin_line(line, true) else {
+            continue;
+        };
+        let same_container = matched == scanner.container_depth();
+        let (mut indent, mut content) = line_content(prefix);
 
-        if let Some(open) = fence {
-            if same_container {
-                if indent < 4 && open.closes(content) {
-                    fence = None;
-                }
-                continue;
-            }
-            // A fence ends implicitly with its enclosing container.
-            fence = None;
-        }
         if let Some(block) = &mut html_block {
-            let blank = block.end == HtmlBlockEnd::BlankLine && content.is_empty();
-            if same_container && !blank {
-                if block.end.closes(content) {
+            let closed = block.end.closes(content);
+            if same_container && !(closed && block.end == HtmlBlockEnd::BlankLine) {
+                if closed {
                     html_block = None;
                 } else if html_name(content).is_some() {
                     block.last_tag = Some(start + line.len() - content.len());
@@ -206,7 +199,12 @@ pub fn repair_markdown_tail(raw_tail: &str, options: &TailRepairOptions) -> Repa
             html_block = None;
         }
 
-        if paragraph && same_container && indent < 4 && is_setext(content) && !inline.in_math() {
+        if paragraph
+            && same_container
+            && indent < 4
+            && is_setext_underline(content)
+            && !inline.in_math()
+        {
             if options.setext_headings && ending.is_empty() {
                 let before_line = &raw_tail[..start];
                 keep_end = before_line
@@ -223,36 +221,27 @@ pub fn repair_markdown_tail(raw_tail: &str, options: &TailRepairOptions) -> Repa
 
         // A lazy paragraph continuation can omit a container prefix. A new block cannot.
         let interrupts = indent < 4
-            && (interrupts_paragraph(content, same_container, inline.in_math())
-                || HtmlBlockEnd::opening(content, false).is_some());
+            && (interrupts_paragraph(prefix, same_container, inline.in_math(), ScanMode::Repair)
+                || html_block_opening(content, false).is_some());
         if inline.in_math() && !same_container {
             inline.literal = Literal::None;
             paragraph = false;
         }
-        if !paragraph || interrupts || content.is_empty() {
+        if !paragraph || interrupts || is_commonmark_blank_line(content) {
             inline.break_paragraph();
-            containers.truncate(kept);
-            while let Some(container) = prefix.open_container() {
-                if matches!(container, Container::Footnote)
-                    && matches!(containers.last(), Some(Container::Footnote))
-                {
-                    containers.pop();
-                }
-                containers.push(container);
-            }
-            (indent, content) = prefix.content();
+            let prefix = scanner.open_containers(prefix, matched, ScanMode::Repair);
+            (indent, content) = line_content(prefix);
 
-            if indent >= 4 || content.is_empty() || is_thematic_break(content) {
+            if indent >= 4 || is_commonmark_blank_line(content) || is_thematic_break(content) {
                 paragraph = false;
                 continue;
             }
-            if let Some(open) = Fence::opening(content) {
-                fence = Some(open);
+            if scanner.open_fence(prefix) {
                 inline.literal = Literal::None;
                 paragraph = false;
                 continue;
             }
-            if let Some(end) = HtmlBlockEnd::opening(content, true) {
+            if let Some(end) = html_block_opening(content, true) {
                 if !end.closes(content) {
                     let last_tag = html_name(content).map(|_| start + line.len() - content.len());
                     html_block = Some(HtmlBlock { end, last_tag });
@@ -262,7 +251,7 @@ pub fn repair_markdown_tail(raw_tail: &str, options: &TailRepairOptions) -> Repa
             }
         }
 
-        let heading_len = atx_marker_len(content);
+        let heading_len = atx_heading_content(content).map_or(0, |rest| content.len() - rest.len());
         let start = start + line.len() - content.len() + heading_len;
         let end = start + content.len() - heading_len;
         let was_in_math = inline.in_math();
@@ -273,7 +262,7 @@ pub fn repair_markdown_tail(raw_tail: &str, options: &TailRepairOptions) -> Repa
         }
     }
 
-    if fence.is_some() {
+    if scanner.has_open_fence() {
         return RepairedTail::identity(raw_tail);
     }
     if !inline.in_math() {
@@ -285,44 +274,12 @@ pub fn repair_markdown_tail(raw_tail: &str, options: &TailRepairOptions) -> Repa
             })
             .unwrap_or(keep_end);
     }
-    inline.repair(raw_tail, keep_end, &containers, options)
+    inline.repair(raw_tail, keep_end, scanner.containers(), options)
 }
 
-const HORIZONTAL_SPACE: [char; 2] = [' ', '\t'];
-
-fn is_horizontal_space(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t')
-}
-
-fn run_len(bytes: &[u8], marker: u8) -> usize {
-    bytes.iter().take_while(|&&byte| byte == marker).count()
-}
-
-#[derive(Clone, Copy)]
-struct Fence {
-    marker: u8,
-    len: usize,
-}
-
-impl Fence {
-    fn opening(line: &str) -> Option<Self> {
-        let marker @ (b'`' | b'~') = *line.as_bytes().first()? else {
-            return None;
-        };
-        let len = run_len(line.as_bytes(), marker);
-        (len >= 3 && (marker == b'~' || !line[len..].contains('`'))).then_some(Self { marker, len })
-    }
-
-    fn closes(self, line: &str) -> bool {
-        let len = run_len(line.as_bytes(), self.marker);
-        len >= self.len && line[len..].trim_end_matches(HORIZONTAL_SPACE).is_empty()
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum HtmlBlockEnd {
-    BlankLine,
-    Token(&'static str),
+fn line_content(mut prefix: LinePrefix<'_>) -> (usize, &str) {
+    let indent = prefix.spaces(4);
+    (indent, prefix.rest().trim_start_matches(HORIZONTAL_SPACE))
 }
 
 struct HtmlBlock {
@@ -330,45 +287,25 @@ struct HtmlBlock {
     last_tag: Option<usize>,
 }
 
-impl HtmlBlockEnd {
-    fn opening(line: &str, at_block_start: bool) -> Option<Self> {
-        if let Some(end) = html_markup_end(line) {
-            return Some(Self::Token(end));
-        }
-        let (name, rest) = html_name(line)?;
-        let next = rest.as_bytes().first().copied();
-        if !line.starts_with("</") && next.is_none_or(|b| b == b'>' || is_horizontal_space(b)) {
-            for (tag, end) in [
-                ("pre", "</pre>"),
-                ("script", "</script>"),
-                ("style", "</style>"),
-                ("textarea", "</textarea>"),
-            ] {
-                if name.eq_ignore_ascii_case(tag) {
-                    return Some(Self::Token(end));
-                }
-            }
-        }
-        let block_tag = (next.is_none_or(|b| b == b'>' || is_horizontal_space(b))
-            || rest.starts_with("/>"))
-            && HTML_BLOCK_TAGS
-                .split_ascii_whitespace()
-                .any(|tag| name.eq_ignore_ascii_case(tag));
-        let standalone_tag = at_block_start
-            && complete_tag_rest(rest, line.starts_with("</"))
-                .is_some_and(|tail| tail.trim_matches(HORIZONTAL_SPACE).is_empty());
-        (block_tag || standalone_tag).then_some(Self::BlankLine)
+fn html_block_opening(line: &str, at_block_start: bool) -> Option<HtmlBlockEnd> {
+    if let Some(end) = html_literal_end(line, ScanMode::Repair) {
+        return Some(end);
     }
-
-    fn closes(self, line: &str) -> bool {
-        match self {
-            Self::BlankLine => false,
-            Self::Token(end) => line
-                .as_bytes()
-                .windows(end.len())
-                .any(|bytes| bytes.eq_ignore_ascii_case(end.as_bytes())),
-        }
+    if let Some(closer) = html_markup_end(line) {
+        return Some(HtmlBlockEnd::Token(closer));
     }
+    let (name, rest) = html_name(line)?;
+    let block_tag = (rest
+        .bytes()
+        .next()
+        .is_none_or(|b| b == b'>' || horizontal_space(b))
+        || rest.starts_with("/>"))
+        && HTML_BLOCK_TAGS
+            .split_ascii_whitespace()
+            .any(|tag| name.eq_ignore_ascii_case(tag));
+    let standalone_tag = at_block_start
+        && complete_tag_rest(rest, line.starts_with("</")).is_some_and(is_commonmark_blank_line);
+    (block_tag || standalone_tag).then_some(HtmlBlockEnd::BlankLine)
 }
 
 const HTML_BLOCK_TAGS: &str = "address article aside base basefont blockquote body caption center
@@ -378,9 +315,7 @@ const HTML_BLOCK_TAGS: &str = "address article aside base basefont blockquote bo
     title tr track ul";
 
 fn html_markup_end(line: &str) -> Option<&'static str> {
-    if line.starts_with("<!--") {
-        Some("-->")
-    } else if line.starts_with("<?") {
+    if line.starts_with("<?") {
         Some("?>")
     } else if line.starts_with("<![CDATA[") {
         Some("]]>")
@@ -447,213 +382,6 @@ fn complete_tag_rest(mut rest: &str, closing: bool) -> Option<&str> {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Container {
-    Quote,
-    List(usize),
-    Footnote,
-}
-
-#[derive(Clone, Copy)]
-struct LinePrefix<'a> {
-    rest: &'a str,
-    column: usize,
-    tab_spaces: usize,
-}
-
-impl<'a> LinePrefix<'a> {
-    fn new(rest: &'a str) -> Self {
-        Self {
-            rest,
-            column: 0,
-            tab_spaces: 0,
-        }
-    }
-
-    fn spaces(&mut self, limit: usize) -> usize {
-        let start = self.column;
-        while self.column - start < limit {
-            if self.tab_spaces == 0 {
-                self.tab_spaces = match self.rest.as_bytes().first() {
-                    Some(b' ') => 1,
-                    Some(b'\t') => 4 - self.column % 4,
-                    _ => break,
-                };
-                self.rest = &self.rest[1..];
-            }
-            let used = self.tab_spaces.min(limit - (self.column - start));
-            self.column += used;
-            self.tab_spaces -= used;
-        }
-        self.column - start
-    }
-
-    fn marker(&mut self, len: usize) {
-        self.rest = &self.rest[len..];
-        self.column += len;
-    }
-
-    fn quote(&mut self) -> bool {
-        if self.rest.starts_with('>') {
-            self.marker(1);
-            self.spaces(1);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn continue_in(&mut self, container: Container) -> bool {
-        let mut next = *self;
-        let matched = match container {
-            Container::Quote => next.spaces(4) < 4 && next.quote(),
-            Container::List(indent) => next.spaces(indent) == indent || next.rest.is_empty(),
-            Container::Footnote => next.spaces(4) == 4 || next.rest.is_empty(),
-        };
-        if matched {
-            *self = next;
-        }
-        matched
-    }
-
-    fn open_container(&mut self) -> Option<Container> {
-        let mut next = *self;
-        let indent = next.spaces(4);
-        if indent == 4 {
-            return None;
-        }
-        if next.quote() {
-            *self = next;
-            return Some(Container::Quote);
-        }
-        if let Some(marker_len) = footnote_marker_len(next.rest) {
-            // The parser starts a fresh line prefix after the definition marker and padding.
-            *self = Self::new(next.rest[marker_len..].trim_start_matches(HORIZONTAL_SPACE));
-            return Some(Container::Footnote);
-        }
-        let (marker_len, _) = list_marker(next.rest)?;
-        if is_thematic_break(next.rest) {
-            return None;
-        }
-        next.marker(marker_len);
-        let mut after_marker = next;
-        let padding = after_marker.spaces(5);
-        let padding = if padding == 5 || after_marker.rest.is_empty() {
-            next.spaces(1);
-            1
-        } else {
-            next = after_marker;
-            padding
-        };
-        *self = next;
-        Some(Container::List(indent + marker_len + padding))
-    }
-
-    fn content(mut self) -> (usize, &'a str) {
-        let indent = self.spaces(4);
-        (indent, self.rest.trim_start_matches(HORIZONTAL_SPACE))
-    }
-}
-
-fn footnote_marker_len(line: &str) -> Option<usize> {
-    let label = line.strip_prefix("[^")?;
-    let mut chars = label.char_indices().peekable();
-    let mut has_content = false;
-    while let Some((index, ch)) = chars.next() {
-        match ch {
-            '[' => return None,
-            ']' => {
-                return (has_content && label.as_bytes().get(index + 1) == Some(&b':'))
-                    .then_some(index + 4);
-            }
-            '\\' if chars
-                .peek()
-                .is_some_and(|(_, ch)| ch.is_ascii_punctuation()) =>
-            {
-                chars.next();
-                has_content = true;
-            }
-            _ => has_content |= !ch.is_ascii_whitespace(),
-        }
-    }
-    None
-}
-
-// The bool indicates whether the marker can interrupt an existing paragraph.
-fn list_marker(line: &str) -> Option<(usize, bool)> {
-    let bytes = line.as_bytes();
-    let (len, can_interrupt) = match bytes.first()? {
-        b'-' | b'+' | b'*' => (1, true),
-        b'0'..=b'9' => {
-            let digits = bytes
-                .iter()
-                .take_while(|b| b.is_ascii_digit())
-                .take(10)
-                .count();
-            if digits > 9 || !matches!(bytes.get(digits), Some(b'.' | b')')) {
-                return None;
-            }
-            let one = bytes[..digits]
-                .strip_suffix(b"1")
-                .is_some_and(|prefix| prefix.iter().all(|&byte| byte == b'0'));
-            (digits + 1, one)
-        }
-        _ => return None,
-    };
-    if bytes
-        .get(len)
-        .is_some_and(|&byte| !is_horizontal_space(byte))
-    {
-        return None;
-    }
-    Some((
-        len,
-        can_interrupt && !line[len..].trim_start_matches(HORIZONTAL_SPACE).is_empty(),
-    ))
-}
-
-fn atx_marker_len(line: &str) -> usize {
-    let bytes = line.as_bytes();
-    let count = run_len(bytes, b'#');
-    if (1..=6).contains(&count) && bytes.get(count).is_none_or(|&b| is_horizontal_space(b)) {
-        count
-    } else {
-        0
-    }
-}
-
-fn is_thematic_break(line: &str) -> bool {
-    let Some(&marker @ (b'-' | b'*' | b'_')) = line.as_bytes().first() else {
-        return false;
-    };
-    let mut count = 0;
-    for byte in line.bytes().filter(|&byte| !is_horizontal_space(byte)) {
-        if byte != marker {
-            return false;
-        }
-        count += 1;
-    }
-    count >= 3
-}
-
-fn is_setext(line: &str) -> bool {
-    let Some(&marker @ (b'-' | b'=')) = line.as_bytes().first() else {
-        return false;
-    };
-    line.trim_end_matches(HORIZONTAL_SPACE)
-        .bytes()
-        .all(|byte| byte == marker)
-}
-
-fn interrupts_paragraph(line: &str, same_container: bool, in_math: bool) -> bool {
-    line.starts_with('>')
-        || atx_marker_len(line) != 0
-        || Fence::opening(line).is_some()
-        || (!in_math && is_thematic_break(line))
-        || footnote_marker_len(line).is_some()
-        || list_marker(line).is_some_and(|(_, can_interrupt)| !same_container || can_interrupt)
-}
-
 #[derive(Default)]
 struct InlineScan {
     literal: Literal,
@@ -711,7 +439,7 @@ impl Destination {
                 b')' => self.parens -= 1,
                 _ => {}
             }
-            self.after_space = is_horizontal_space(byte);
+            self.after_space = horizontal_space(byte);
             self.first &= self.after_space;
         }
         self.parens == 0
@@ -744,7 +472,7 @@ impl HtmlTag {
                 b'"' | b'\'' if self.after_equals => self.quote = Some(byte),
                 _ => {}
             }
-            if !is_horizontal_space(byte) {
+            if !horizontal_space(byte) {
                 self.after_equals = byte == b'=';
             }
         }
@@ -1041,8 +769,9 @@ fn append_container_prefix(text: &mut String, containers: &[Container]) {
     for container in containers {
         match *container {
             Container::Quote => text.push_str("> "),
-            Container::List(indent) => text.extend(std::iter::repeat_n(' ', indent)),
-            Container::Footnote => text.push_str("    "),
+            Container::List(indent) | Container::Footnote(indent) => {
+                text.extend(std::iter::repeat_n(' ', indent));
+            }
         }
     }
 }

@@ -340,6 +340,7 @@ mod tests {
         let id = NodeId::new(u64::MAX);
         let dto = UpdateDto::from(Update {
             changed_nodes: vec![id],
+            newly_stabilized_roots: vec![id],
             text_appends: vec![TextAppend {
                 node_id: id,
                 range: 1..5,
@@ -347,6 +348,7 @@ mod tests {
             ..Update::default()
         });
         assert_eq!(dto.changed_nodes, ["18446744073709551615"]);
+        assert_eq!(dto.newly_stabilized_roots, dto.changed_nodes);
         assert_eq!(dto.text_appends[0].node_id, dto.changed_nodes[0]);
         assert_eq!(dto.text_appends[0].range, 1..5);
     }

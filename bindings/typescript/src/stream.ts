@@ -57,6 +57,7 @@ export class MdStream implements Disposable {
             changedNodes: [],
             removedNodes: [],
             changedRoots: [],
+            newlyStabilizedRoots: [],
             rootsChanged: false,
             resourcesChanged: false,
             textAppends: [],

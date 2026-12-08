@@ -2,8 +2,11 @@ use std::{collections::BTreeMap, ops::Range};
 
 use crate::{
     LimitKind, Limits, StreamError,
-    frontier::{
-        ContainerScanner, block_line_content, is_commonmark_blank_line, physical_line_start,
+    container::{
+        ContainerScanner, HORIZONTAL_SPACE, HtmlBlockEnd, ScanMode, atx_heading_content,
+        block_line_content, continue_containers, definition_marker_len, html_literal_end,
+        interrupts_paragraph, is_commonmark_blank_line, is_setext_underline, is_thematic_break,
+        physical_line_start, run_len,
     },
 };
 
@@ -120,7 +123,7 @@ pub(crate) fn scan_custom_blocks(
         scanned_bytes: source.len(),
         ..CustomScan::default()
     };
-    let mut containers = ContainerScanner::default();
+    let mut containers = MarkdownContainers::default();
     let mut literals = MarkdownLiterals::default();
     let mut open = Vec::<OpenCustom>::new();
     let mut metadata_bytes = 0;
@@ -154,12 +157,12 @@ pub(crate) fn scan_custom_blocks(
             let content_start = line_start + line.len() - content.len();
             if !continues_paragraph {
                 literals = MarkdownLiterals::default();
-                if let Some(closer) = block_html_closer(content) {
-                    if !block_html_closes(content, closer) {
+                if let Some(end) = html_literal_end(content, ScanMode::Markdown) {
+                    if !end.closes(content) {
                         literals.html = Some(HtmlLiteral {
                             start: content_start,
-                            depth: containers.container_depth(),
-                            kind: HtmlLiteralKind::Block(closer),
+                            depth: containers.scanner.container_depth(),
+                            kind: HtmlLiteralKind::Block(end),
                         });
                     }
                     continue;
@@ -178,7 +181,7 @@ pub(crate) fn scan_custom_blocks(
                     block.source.end = offset;
                     block.body.end = line_start;
                     open.pop();
-                    containers = ContainerScanner::default();
+                    containers = MarkdownContainers::default();
                 }
                 continue;
             }
@@ -212,7 +215,7 @@ pub(crate) fn scan_custom_blocks(
                                 colons: opening.colons,
                             });
                         }
-                        containers = ContainerScanner::default();
+                        containers = MarkdownContainers::default();
                         continue;
                     }
                 }
@@ -270,7 +273,9 @@ fn parse_closing(line: &str) -> Option<Closing<'_>> {
     let content = block_line_content(line)?;
     if let Some(tag) = content.strip_prefix("</") {
         let (name, tail) = split_name(tag)?;
-        let after_angle = tail.trim_start_matches([' ', '\t']).strip_prefix('>')?;
+        let after_angle = tail
+            .trim_start_matches(HORIZONTAL_SPACE)
+            .strip_prefix('>')?;
         return is_commonmark_blank_line(after_angle).then_some(Closing::Tag(name));
     }
     let colons = content.bytes().take_while(|&byte| byte == b':').count();
@@ -345,11 +350,11 @@ fn parse_opening<'a>(line: &'a str, specs: &[CustomBlockSpec]) -> Option<Opening
     if colons < 3 {
         return None;
     }
-    let (name, attributes) = split_name(content[colons..].trim_start_matches([' ', '\t']))?;
+    let (name, attributes) = split_name(content[colons..].trim_start_matches(HORIZONTAL_SPACE))?;
     let spec_index = specs
         .iter()
         .position(|spec| spec.kind == CustomBlockKind::Directive && spec.name == name)?;
-    if !attributes.is_empty() && !attributes.starts_with([' ', '\t']) {
+    if !attributes.is_empty() && !attributes.starts_with(HORIZONTAL_SPACE) {
         return None;
     }
     Some(Opening {
@@ -379,12 +384,12 @@ fn self_closing_attributes(raw: &str) -> Option<&str> {
     let attributes = raw.strip_suffix('/')?;
     let mut remaining = raw;
     loop {
-        remaining = remaining.trim_start_matches([' ', '\t']);
+        remaining = remaining.trim_start_matches(HORIZONTAL_SPACE);
         if remaining == "/" {
             return Some(attributes);
         }
         let (_, _, rest) = next_attribute(remaining)?;
-        if rest != "/" && !rest.starts_with([' ', '\t']) {
+        if rest != "/" && !rest.starts_with(HORIZONTAL_SPACE) {
             return None;
         }
         remaining = rest;
@@ -426,7 +431,7 @@ fn parse_attributes(
     let mut attributes = BTreeMap::new();
     let mut bytes = *metadata_bytes;
     loop {
-        raw = raw.trim_start_matches([' ', '\t']);
+        raw = raw.trim_start_matches(HORIZONTAL_SPACE);
         if raw.is_empty() {
             break;
         }
@@ -434,7 +439,7 @@ fn parse_attributes(
             return Ok(None);
         };
         raw = rest;
-        if (!raw.is_empty() && !raw.starts_with([' ', '\t'])) || attributes.contains_key(key) {
+        if (!raw.is_empty() && !raw.starts_with(HORIZONTAL_SPACE)) || attributes.contains_key(key) {
             return Ok(None);
         }
         check_limit(
@@ -459,8 +464,8 @@ fn next_attribute(raw: &str) -> Option<(&str, &str, &str)> {
         return None;
     }
     let (key, tail) = raw.split_at(key_len);
-    if let Some(assignment) = tail.trim_start_matches([' ', '\t']).strip_prefix('=') {
-        let (value, rest) = attribute_value(assignment.trim_start_matches([' ', '\t']))?;
+    if let Some(assignment) = tail.trim_start_matches(HORIZONTAL_SPACE).strip_prefix('=') {
+        let (value, rest) = attribute_value(assignment.trim_start_matches(HORIZONTAL_SPACE))?;
         Some((key, value, rest))
     } else {
         Some((key, "true", tail))
@@ -483,38 +488,56 @@ fn attribute_value(raw: &str) -> Option<(&str, &str)> {
     (length > 0).then(|| raw.split_at(length))
 }
 
-/// The line content starts after container markers and Markdown indentation.
-pub(super) fn block_html_closer(content: &str) -> Option<&'static str> {
-    if content.starts_with("<!--") {
-        return Some("-->");
-    }
-    let opening = content.strip_prefix('<')?.as_bytes();
-    [
-        ("pre", "</pre>"),
-        ("script", "</script>"),
-        ("style", "</style>"),
-        ("textarea", "</textarea>"),
-    ]
-    .into_iter()
-    .find_map(|(tag, closer)| {
-        let name = opening.get(..tag.len())?;
-        let boundary = matches!(
-            opening.get(tag.len()),
-            None | Some(b'\t'..=b'\r' | b' ' | b'>')
-        );
-        (boundary && name.eq_ignore_ascii_case(tag.as_bytes())).then_some(closer)
-    })
+/// Tracks paragraph continuation for custom blocks and inline literal lookahead.
+#[derive(Clone, Default)]
+struct MarkdownContainers {
+    scanner: ContainerScanner,
+    paragraph: bool,
 }
 
-fn block_html_closes(line: &str, closer: &str) -> bool {
-    line.as_bytes()
-        .windows(closer.len())
-        .any(|bytes| bytes.eq_ignore_ascii_case(closer.as_bytes()))
+impl MarkdownContainers {
+    /// Returns Markdown content outside fenced or indented code, and whether it continues a
+    /// paragraph from the preceding line.
+    fn scan_line<'a>(&mut self, line: &'a str, complete: bool) -> Option<(&'a str, bool)> {
+        let (prefix, matched) = self.scanner.begin_line(line, complete)?;
+        let same_container = matched == self.scanner.container_depth();
+        let blank = is_commonmark_blank_line(prefix.rest());
+        let setext = self.paragraph
+            && same_container
+            && prefix
+                .indented()
+                .is_some_and(|p| is_setext_underline(p.rest()));
+        let continues_paragraph = self.paragraph
+            && !blank
+            && !setext
+            && !interrupts_paragraph(prefix, same_container, false, ScanMode::Markdown);
+        if continues_paragraph {
+            // Lazy paragraph continuation can omit its containers. Keep the stack available
+            // for the next line, where the explicit prefixes may return.
+            return Some((prefix.rest(), true));
+        }
+
+        self.paragraph = false;
+        let prefix = self
+            .scanner
+            .open_containers(prefix, matched, ScanMode::Markdown);
+        if self.scanner.open_fence(prefix) {
+            return None;
+        }
+        let text = prefix.indented()?.rest();
+        self.paragraph = !setext
+            && !is_commonmark_blank_line(text)
+            && atx_heading_content(text).is_none()
+            && !is_thematic_break(text)
+            && html_literal_end(text, ScanMode::Markdown).is_none()
+            && definition_marker_len(text).is_none();
+        Some((text, false))
+    }
 }
 
 #[derive(Clone, Copy)]
 enum HtmlLiteralKind {
-    Block(&'static str),
+    Block(HtmlBlockEnd),
     InlineComment,
 }
 
@@ -539,20 +562,20 @@ impl MarkdownLiterals {
         source: &str,
         start: usize,
         line: &str,
-        containers: &ContainerScanner,
+        containers: &MarkdownContainers,
     ) -> bool {
         let Some(html) = self.html else {
             return false;
         };
-        if !containers.continues_at_depth(line, html.depth) {
+        if continue_containers(containers.scanner.containers(), line).1 < html.depth {
             *self = Self::default();
             return false;
         }
 
         // Content inside an HTML literal must leave the container and fence state untouched.
         match html.kind {
-            HtmlLiteralKind::Block(closer) => {
-                if block_html_closes(line, closer) {
+            HtmlLiteralKind::Block(end) => {
+                if end.closes(line) {
                     self.html = None;
                 }
             }
@@ -568,7 +591,7 @@ impl MarkdownLiterals {
         source: &str,
         mut cursor: usize,
         end: usize,
-        containers: &ContainerScanner,
+        containers: &MarkdownContainers,
     ) {
         while cursor < end {
             let rest = &source[cursor..end];
@@ -589,7 +612,7 @@ impl MarkdownLiterals {
             cursor += syntax;
             let rest = &source[cursor..end];
             if rest.starts_with('`') {
-                let run = rest.bytes().take_while(|&byte| byte == b'`').count();
+                let run = run_len(rest.as_bytes(), b'`');
                 if self.backticks == run {
                     self.backticks = 0;
                 } else if self.backticks == 0
@@ -601,7 +624,7 @@ impl MarkdownLiterals {
             } else if self.backticks == 0 && rest.starts_with("<!--") {
                 self.html = Some(HtmlLiteral {
                     start: cursor,
-                    depth: containers.container_depth(),
+                    depth: containers.scanner.container_depth(),
                     kind: HtmlLiteralKind::InlineComment,
                 });
                 cursor += 4;
@@ -622,7 +645,7 @@ impl MarkdownLiterals {
         cursor: usize,
         end: usize,
         run: usize,
-        containers: &ContainerScanner,
+        containers: &MarkdownContainers,
     ) -> bool {
         if cursor >= self.indexed_until {
             // Index once per paragraph. An unmatched backtick run remains plain text, so a
@@ -649,10 +672,7 @@ impl MarkdownLiterals {
 
     fn index_runs(&mut self, mut text: &str, mut offset: usize) {
         while let Some(start) = text.find('`') {
-            let run = text[start..]
-                .bytes()
-                .take_while(|&byte| byte == b'`')
-                .count();
+            let run = run_len(&text.as_bytes()[start..], b'`');
             self.last_tick_run.insert(run, offset + start);
             offset += start + run;
             text = &text[start + run..];

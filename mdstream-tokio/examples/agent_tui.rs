@@ -55,6 +55,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
             if !smoke && !update.changed_nodes.is_empty() {
                 println!("Updated {} Markdown nodes", update.changed_nodes.len());
             }
+            if !smoke && !update.newly_stabilized_roots.is_empty() {
+                println!("Ready for scrollback: {:?}", update.newly_stabilized_roots);
+            }
         }
         update_count
     });
@@ -100,13 +103,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
     assert!(doc.is_finished());
     assert_eq!(doc.source(), [INTRO, DIAGRAM].concat().concat());
     assert!(doc.nodes().any(|node| node.is_mermaid()));
+    let stable_blocks = doc.stable_blocks().count();
+    assert_eq!(stable_blocks, doc.roots().len());
     let raw_chunk_count = (INTRO.len() + DIAGRAM.len()) as u64;
     let push_calls = stream.metrics().push_calls;
     assert!(push_calls < raw_chunk_count);
     let status = if smoke { "SMOKE_OK" } else { "Finished" };
     println!(
         "{status} {raw_chunk_count} chunks, {push_calls} pushes, {update_count} updates, \
-         live nested code {live_code:?}, Mermaid key current, document finalized"
+         live nested code {live_code:?}, Mermaid key current, {stable_blocks} stable blocks"
     );
     Ok(())
 }

@@ -85,6 +85,8 @@ export interface Update {
   changedNodes: NodeId[];
   removedNodes: NodeId[];
   changedRoots: NodeId[];
+  /** Top-level roots that became stable in this update. */
+  readonly newlyStabilizedRoots: readonly NodeId[];
   rootsChanged: boolean;
   resourcesChanged: boolean;
   textAppends: TextAppend[];

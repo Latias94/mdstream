@@ -1,6 +1,8 @@
+use std::collections::BTreeSet;
+
 use mdstream::{
-    CodeBlockSyntax, CodeFenceMarker, CustomBlockSpec, Document, LimitKind, Limits, MdStream,
-    NodeKind, ResourceKind, SourceMapSegment, Stability, StreamError, TailRepairOptions,
+    CodeBlockSyntax, CodeFenceMarker, CustomBlockSpec, Document, LimitKind, Limits, MdStream, Node,
+    NodeKind, ResourceKind, SourceMapSegment, Stability, StreamError, TailRepairOptions, Update,
     repair_markdown_tail,
 };
 use mdstream_conformance::{
@@ -294,6 +296,29 @@ fn pulldown_global_link_ref_expansion_50_to_80_invariance() {
     });
 }
 
+#[test]
+fn budget_reparse_keeps_stable_roots_when_their_witness_becomes_a_definition() {
+    let url = "a".repeat(2_000);
+    let links = "[a] ".repeat(80);
+    let mut stream = MdStream::new();
+    let first = stream
+        .push(&format!("[a]: /{url}\n\n{links}\n\n[late\n"))
+        .unwrap();
+    let root = stream.document().roots()[0];
+    assert_eq!(first.newly_stabilized_roots, [root]);
+    assert_eq!(document_links(stream.document()).len(), 50);
+
+    let padding = " ".repeat(110_000);
+    let update = stream.push(&format!("label]: /late\n{padding}")).unwrap();
+    let doc = stream.document();
+    assert_eq!(doc.roots(), [root]);
+    assert!(document_links(doc).len() > 50);
+    assert!(update.changed_roots.contains(&root));
+    assert!(update.newly_stabilized_roots.is_empty());
+    assert!(doc.stable_blocks().map(Node::id).eq([root]));
+    assert!(stream.finish().unwrap().newly_stabilized_roots.is_empty());
+}
+
 fn assert_live_and_final(
     stream: &mut MdStream,
     custom: &[CustomBlockSpec],
@@ -512,6 +537,72 @@ fn audit_late_footnote_definition_resolves_escaped_table_label() {
             }
         );
     });
+}
+
+#[test]
+fn stabilized_roots_cover_the_stream_lifecycle() {
+    let mut stream = MdStream::new();
+    let mut batch = Update::default();
+    let mut seen = BTreeSet::new();
+    let mut record = |doc: &Document, update: Update| {
+        for &id in &update.newly_stabilized_roots {
+            assert!(seen.insert(id), "root {id} stabilized twice");
+        }
+        batch.merge(update);
+        let stable: BTreeSet<_> = doc.stable_blocks().map(Node::id).collect();
+        assert_eq!(
+            batch
+                .newly_stabilized_roots
+                .iter()
+                .copied()
+                .collect::<BTreeSet<_>>(),
+            stable
+        );
+    };
+
+    let update = stream.push("# Title\n\n[guide][docs]\n").unwrap();
+    let doc = stream.document();
+    let [title, guide] = *doc.roots() else {
+        panic!("expected two roots");
+    };
+    assert_eq!(update.newly_stabilized_roots, [title]);
+    assert!(doc.provisional_blocks().map(Node::id).eq([guide]));
+    record(doc, update);
+
+    let update = stream.push("\n# Witness\n").unwrap();
+    assert_eq!(update.newly_stabilized_roots, [guide]);
+    record(stream.document(), update);
+
+    let update = stream.push("\n[docs]: /guide\n").unwrap();
+    assert!(update.changed_roots.contains(&guide));
+    assert!(update.changed_nodes.contains(&guide));
+    assert!(update.newly_stabilized_roots.is_empty());
+    assert_eq!(stream.metrics().semantic_correction_passes, 1);
+    record(stream.document(), update);
+
+    let update = stream.push("\n# Tail\n\nLast").unwrap();
+    record(stream.document(), update);
+    let pending: Vec<_> = stream
+        .document()
+        .provisional_blocks()
+        .map(Node::id)
+        .collect();
+    assert_eq!(pending.len(), 2);
+
+    let update = stream.finish().unwrap();
+    assert_eq!(update.newly_stabilized_roots, pending);
+    let doc = stream.document();
+    assert!(
+        doc.stable_blocks()
+            .map(Node::id)
+            .eq(doc.roots().iter().copied())
+    );
+    assert!(doc.provisional_blocks().next().is_none());
+    record(doc, update);
+    assert!(stream.finish().unwrap().newly_stabilized_roots.is_empty());
+    let reset = stream.reset();
+    assert!(reset.newly_stabilized_roots.is_empty());
+    record(stream.document(), reset);
 }
 
 #[test]

@@ -2,11 +2,17 @@ use std::ops::Range;
 
 use crate::{
     CodeBlockSyntax, CodeFenceMarker, Document, Limits, Node, NodeId, NodeKind, SemanticText,
+    container::{
+        Container, HORIZONTAL_SPACE, LinePrefix, ScanMode, atx_heading_content,
+        continue_containers, definition_marker_len, horizontal_space, interrupts_paragraph,
+        is_setext_underline, is_thematic_break, looks_like_fence_close, physical_line_start,
+    },
     custom::{
-        CustomBlockSpec, CustomStartContext, block_html_closer, custom_line_is_boundary,
-        custom_start_context_at,
+        CustomBlockSpec, CustomStartContext, custom_line_is_boundary, custom_start_context_at,
     },
 };
+
+pub(crate) use crate::container::is_commonmark_blank_line;
 
 /// Active open fenced code block context tracked through CommonMark container columns
 /// (4-column tab stops, list content indents, blockquote `>` depth, and fence marker/length).
@@ -91,411 +97,6 @@ pub(crate) enum FastPathPlan {
     },
 }
 
-pub(crate) fn is_commonmark_blank_line(line: &str) -> bool {
-    line.strip_suffix('\n')
-        .unwrap_or(line)
-        .bytes()
-        .all(horizontal_space)
-}
-
-fn horizontal_space(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t')
-}
-
-pub(super) fn physical_line_start(source: &str, offset: usize) -> usize {
-    let prefix = source.get(..offset);
-    let newline = match prefix {
-        Some(prefix) => prefix.rfind('\n'),
-        None => source.as_bytes()[..offset]
-            .iter()
-            .rposition(|&byte| byte == b'\n'),
-    };
-    newline.map_or(0, |n| n + 1)
-}
-
-fn marker_byte(marker: CodeFenceMarker) -> u8 {
-    match marker {
-        CodeFenceMarker::Backtick => b'`',
-        CodeFenceMarker::Tilde => b'~',
-    }
-}
-
-fn leading_run(text: &str, byte: u8) -> usize {
-    text.bytes().take_while(|&next| next == byte).count()
-}
-
-pub(super) fn block_line_content(line: &str) -> Option<&str> {
-    LinePrefix::new(line).indented().map(LinePrefix::rest)
-}
-
-/// Byte and column cursor for the prefix of one physical line. A container may consume only
-/// part of a tab stop. The remaining columns then act as indentation for the next prefix.
-#[derive(Clone, Copy)]
-struct LinePrefix<'a> {
-    line: &'a str,
-    byte: usize,
-    column: usize,
-    virtual_spaces: usize,
-    tab_origin: usize,
-}
-
-impl<'a> LinePrefix<'a> {
-    fn new(line: &'a str) -> Self {
-        Self {
-            line,
-            byte: 0,
-            column: 0,
-            virtual_spaces: 0,
-            tab_origin: 0,
-        }
-    }
-
-    fn rest(self) -> &'a str {
-        &self.line[self.byte..]
-    }
-
-    fn spaces(&mut self, limit: usize) -> usize {
-        let start = self.column;
-        while self.column - start < limit {
-            if self.virtual_spaces == 0 {
-                self.virtual_spaces = match self.line.as_bytes().get(self.byte) {
-                    Some(b' ') => 1,
-                    Some(b'\t') => 4 - (self.column - self.tab_origin) % 4,
-                    _ => break,
-                };
-                self.byte += 1;
-            }
-            let consumed = self.virtual_spaces.min(limit - (self.column - start));
-            self.virtual_spaces -= consumed;
-            self.column += consumed;
-        }
-        self.column - start
-    }
-
-    fn indented(mut self) -> Option<Self> {
-        (self.spaces(4) < 4).then_some(self)
-    }
-
-    fn advance(&mut self, bytes: usize) {
-        self.byte += bytes;
-        self.column += bytes;
-    }
-
-    fn quote(self) -> Option<Self> {
-        let mut prefix = self.indented()?;
-        if !prefix.rest().starts_with('>') {
-            return None;
-        }
-        prefix.advance(1);
-        prefix.spaces(1);
-        Some(prefix)
-    }
-
-    fn list(self) -> Option<ListPrefix<'a>> {
-        self.list_prefix(false)
-    }
-
-    fn list_prefix(self, known_list: bool) -> Option<ListPrefix<'a>> {
-        let mut prefix = self.indented()?;
-        let marker = prefix.rest().as_bytes();
-        let (length, can_interrupt) = match *marker.first()? {
-            b'-' | b'+' | b'*' if known_list || !is_thematic_break(prefix.rest()) => (1, true),
-            b'0'..=b'9' => {
-                let digits = marker
-                    .iter()
-                    .take_while(|byte| byte.is_ascii_digit())
-                    .count();
-                if digits > 9 || !matches!(marker.get(digits), Some(b'.' | b')')) {
-                    return None;
-                }
-                let starts_at_one = marker[..digits].ends_with(b"1")
-                    && marker[..digits - 1].iter().all(|&byte| byte == b'0');
-                (digits + 1, starts_at_one)
-            }
-            _ => return None,
-        };
-        prefix.advance(length);
-        let blank = prefix
-            .rest()
-            .bytes()
-            .find(|&byte| !horizontal_space(byte))
-            .is_none_or(|byte| byte == b'\n');
-        let marker_end = prefix;
-        let spaces = prefix.spaces(5);
-        if spaces == 0 && !blank {
-            return None;
-        }
-        let indent = if blank || spaces == 5 {
-            prefix = marker_end;
-            prefix.spaces(1);
-            marker_end.column + 1 - self.column
-        } else {
-            prefix.column - self.column
-        };
-        Some(ListPrefix {
-            content: prefix,
-            indent,
-            interrupts: can_interrupt && !blank,
-        })
-    }
-
-    fn footnote(self) -> Option<Self> {
-        let mut prefix = self.indented()?;
-        let text = prefix.rest();
-        if !text.starts_with("[^") {
-            return None;
-        }
-        prefix.advance(definition_marker_len(text)?);
-        prefix.spaces(usize::MAX);
-        // GFM starts a fresh line prefix after a footnote's definition marker.
-        prefix.tab_origin = prefix.column;
-        Some(prefix)
-    }
-
-    fn fence(self, containers: &[Container]) -> Option<OpenFenceContext> {
-        let prefix = self.indented()?;
-        let text = prefix.rest();
-        let marker = match text.as_bytes().first()? {
-            b'`' => CodeFenceMarker::Backtick,
-            b'~' => CodeFenceMarker::Tilde,
-            _ => return None,
-        };
-        let length = leading_run(text, marker_byte(marker));
-        if length < 3 || (marker == CodeFenceMarker::Backtick && text[length..].contains('`')) {
-            return None;
-        }
-        Some(OpenFenceContext {
-            marker,
-            length: u32::try_from(length).ok()?,
-            list_indent: containers
-                .iter()
-                .map(|container| match container {
-                    Container::Quote => 0,
-                    Container::Indent(width) => *width,
-                    Container::Footnote => 4,
-                })
-                .sum(),
-            quote_depth: containers
-                .iter()
-                .filter(|&&container| container == Container::Quote)
-                .count(),
-            fence_indent_within_container: prefix.column - self.column,
-        })
-    }
-
-    fn starts_with_marker(self, marker: CodeFenceMarker) -> bool {
-        self.indented()
-            .is_some_and(|prefix| prefix.rest().as_bytes().first() == Some(&marker_byte(marker)))
-    }
-
-    fn closes(self, fence: OpenFenceContext) -> bool {
-        self.indented().is_some_and(|prefix| {
-            looks_like_fence_close(
-                prefix.rest(),
-                marker_byte(fence.marker),
-                fence.length as usize,
-            )
-        })
-    }
-}
-
-struct ListPrefix<'a> {
-    content: LinePrefix<'a>,
-    indent: usize,
-    interrupts: bool,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Container {
-    Quote,
-    Indent(usize),
-    Footnote,
-}
-
-fn continue_containers<'a>(containers: &[Container], line: &'a str) -> (LinePrefix<'a>, usize) {
-    let mut prefix = LinePrefix::new(line);
-    for (index, container) in containers.iter().enumerate() {
-        let next = match *container {
-            Container::Quote => prefix.quote(),
-            Container::Indent(indent) => continue_indented(prefix, indent),
-            Container::Footnote => continue_indented(prefix, 4),
-        };
-        let Some(next) = next else {
-            return (prefix, index);
-        };
-        prefix = next;
-    }
-    (prefix, containers.len())
-}
-
-fn continue_indented(mut prefix: LinePrefix<'_>, indent: usize) -> Option<LinePrefix<'_>> {
-    (prefix.spaces(indent) == indent || prefix.rest().is_empty()).then_some(prefix)
-}
-
-fn looks_like_fence_close(line: &str, marker: u8, minimum: usize) -> bool {
-    let length = leading_run(line, marker);
-    length >= minimum && is_commonmark_blank_line(&line[length..])
-}
-
-fn atx_heading_content(line: &str) -> Option<&str> {
-    let run = leading_run(line, b'#');
-    if (1..=6).contains(&run)
-        && line
-            .as_bytes()
-            .get(run)
-            .copied()
-            .is_none_or(horizontal_space)
-    {
-        return Some(&line[run..]);
-    }
-    None
-}
-
-fn is_thematic_break(line: &str) -> bool {
-    let Some(marker @ (b'-' | b'*' | b'_')) = line.bytes().next() else {
-        return false;
-    };
-    let mut count = 0;
-    for byte in line.bytes() {
-        if byte == marker {
-            count += 1;
-        } else if !horizontal_space(byte) {
-            return false;
-        }
-    }
-    count >= 3
-}
-
-fn is_setext_underline(line: &str) -> bool {
-    let Some(marker @ (b'=' | b'-')) = line.bytes().next() else {
-        return false;
-    };
-    is_commonmark_blank_line(&line[leading_run(line, marker)..])
-}
-
-fn definition_marker_len(line: &str) -> Option<usize> {
-    let label = line.strip_prefix('[')?;
-    let mut bytes = label.bytes().enumerate().peekable();
-    while let Some((index, byte)) = bytes.next() {
-        match byte {
-            b'\\'
-                if bytes
-                    .peek()
-                    .is_some_and(|(_, byte)| byte.is_ascii_punctuation()) =>
-            {
-                bytes.next();
-            }
-            b'[' => return None,
-            b']' => {
-                return (index > 0 && label.as_bytes().get(index + 1) == Some(&b':'))
-                    .then_some(index + 3);
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn interrupts_paragraph(prefix: LinePrefix<'_>, same_container: bool) -> bool {
-    let Some(content) = prefix.indented() else {
-        return false;
-    };
-    let text = content.rest();
-    atx_heading_content(text).is_some()
-        || is_thematic_break(text)
-        || prefix.fence(&[]).is_some()
-        || text.starts_with('>')
-        || block_html_closer(text).is_some()
-        || (text.starts_with("[^") && definition_marker_len(text).is_some())
-        || prefix
-            .list()
-            .is_some_and(|list| list.interrupts || !same_container)
-}
-
-/// Tracks the Markdown containers and fence through successive physical lines. Containers stay
-/// in source order, so interleaved lists and quotes use the same tab stops on every line.
-#[derive(Clone, Default)]
-pub(super) struct ContainerScanner {
-    containers: Vec<Container>,
-    fence: Option<OpenFenceContext>,
-    paragraph: bool,
-}
-
-impl ContainerScanner {
-    pub(super) fn container_depth(&self) -> usize {
-        self.containers.len()
-    }
-
-    pub(super) fn continues_at_depth(&self, line: &str, depth: usize) -> bool {
-        continue_containers(&self.containers, line).1 >= depth
-    }
-
-    /// Returns Markdown content outside fenced or indented code, and whether it continues a
-    /// paragraph from the preceding line.
-    pub(super) fn scan_line<'a>(
-        &mut self,
-        line: &'a str,
-        complete: bool,
-    ) -> Option<(&'a str, bool)> {
-        let (mut prefix, matched) = continue_containers(&self.containers, line);
-        let same_container = matched == self.containers.len();
-        if let Some(fence) = self.fence {
-            if same_container {
-                if complete && prefix.closes(fence) {
-                    self.fence = None;
-                }
-                return None;
-            }
-            self.fence = None;
-        }
-        let blank = is_commonmark_blank_line(prefix.rest());
-        let setext = self.paragraph
-            && same_container
-            && prefix
-                .indented()
-                .is_some_and(|p| is_setext_underline(p.rest()));
-        let continues_paragraph =
-            self.paragraph && !blank && !setext && !interrupts_paragraph(prefix, same_container);
-        if continues_paragraph {
-            // Lazy paragraph continuation can omit its containers. Keep the stack available
-            // for the next line, where the explicit prefixes may return.
-            return Some((prefix.rest(), true));
-        }
-
-        self.paragraph = false;
-        self.containers.truncate(matched);
-        loop {
-            let (container, next) = if let Some(quote) = prefix.quote() {
-                (Container::Quote, quote)
-            } else if let Some(list) = prefix.list() {
-                (Container::Indent(list.indent), list.content)
-            } else if let Some(footnote) = prefix.footnote() {
-                if self.containers.last() == Some(&Container::Footnote) {
-                    self.containers.pop();
-                }
-                (Container::Footnote, footnote)
-            } else {
-                break;
-            };
-            self.containers.push(container);
-            prefix = next;
-        }
-
-        self.fence = prefix.fence(&self.containers);
-        if self.fence.is_some() {
-            return None;
-        }
-        let text = prefix.indented()?.rest();
-        self.paragraph = !setext
-            && !is_commonmark_blank_line(text)
-            && atx_heading_content(text).is_none()
-            && !is_thematic_break(text)
-            && block_html_closer(text).is_none()
-            && definition_marker_len(text).is_none();
-        Some((text, false))
-    }
-}
-
 fn opening_line(source: &str, from: usize) -> (usize, &str) {
     let start = physical_line_start(source, from);
     let line = source[start..]
@@ -522,14 +123,11 @@ pub(crate) fn fenced_code_is_explicitly_closed<'a>(
     if last_start <= opener_start || (!finishing && last_start + last_line.len() == source.len()) {
         return false;
     }
-    let Some((_, containers)) = fence_ancestor_prefix(source, ancestors, opener_start) else {
+    let Some((_, containers)) = replay_container_prefix(source, ancestors, opener_start) else {
         return false;
     };
     let (prefix, matched) = continue_containers(&containers, last_line);
-    matched == containers.len()
-        && prefix.indented().is_some_and(|prefix| {
-            looks_like_fence_close(prefix.rest(), marker_byte(marker), length as usize)
-        })
+    matched == containers.len() && prefix.closes(marker, length as usize)
 }
 
 /// Choose the longest prefix whose successor proves it can be compiled independently.
@@ -635,13 +233,13 @@ fn last_root_proves_exit(
             && !next.is_container_or_list
             && (atx_heading_content(line).is_some()
                 || is_thematic_break(line)
-                || prefix.fence(&[]).is_some()
+                || prefix.fence().is_some()
                 || next.is_custom
                 || next.is_html_block
                 || next.is_table
                 || (next.is_paragraph
                     && !line.starts_with('>')
-                    && prefix.list().is_none()
+                    && prefix.list(false).is_none()
                     && definition_marker_len(line).is_none()));
     }
     if prev.is_footnote_def {
@@ -670,14 +268,16 @@ fn last_root_proves_exit(
         // underline can also replace that paragraph with a setext heading.
         let prev_start = prev.source.start - base;
         let prev_starts_as_label = source[prev_start..]
-            .trim_start_matches([' ', '\t'])
+            .trim_start_matches(HORIZONTAL_SPACE)
             .starts_with('[');
         let setext_underline = prefix
             .indented()
             .is_some_and(|p| is_setext_underline(p.rest()));
         return !prev_starts_as_label
             && !setext_underline
-            && (interrupts_paragraph(prefix, true) || next.is_html_block || next.is_custom);
+            && (interrupts_paragraph(prefix, true, false, ScanMode::Markdown)
+                || next.is_html_block
+                || next.is_custom);
     }
     true
 }
@@ -725,7 +325,7 @@ fn is_structural_boundary(line: &str, custom_blocks: &[CustomBlockSpec]) -> bool
         }
         if let Some(quote) = prefix.quote() {
             prefix = quote;
-        } else if let Some(list) = prefix.list() {
+        } else if let Some(list) = prefix.list(false) {
             prefix = list.content;
         } else {
             break;
@@ -733,9 +333,9 @@ fn is_structural_boundary(line: &str, custom_blocks: &[CustomBlockSpec]) -> bool
     }
     // At this gate the preceding list indent is unknown. A fence-shaped line at column four
     // or beyond can still be a closer once the compiler consumes the list prefix.
-    let mut candidate = prefix.rest().trim_start_matches([' ', '\t']);
+    let mut candidate = prefix.rest().trim_start_matches(HORIZONTAL_SPACE);
     while let Some(rest) = candidate.strip_prefix('>') {
-        candidate = rest.trim_start_matches([' ', '\t']);
+        candidate = rest.trim_start_matches(HORIZONTAL_SPACE);
     }
     looks_like_fence_close(candidate, b'`', 3)
         || looks_like_fence_close(candidate, b'~', 3)
@@ -807,21 +407,35 @@ impl FastPathCache {
                 syntax: CodeBlockSyntax::Fenced { marker, length },
                 ..
             } if !leaf.closed => {
-                let (opener_start, opener) = opening_line(source, leaf.source.start);
+                let opener_start = physical_line_start(source, leaf.source.start);
                 // A newline must already have established the opener in the projection.
                 if opener_start < line_start {
-                    cache.fence_ctx = fence_ancestor_prefix(
+                    cache.fence_ctx = replay_container_prefix(
                         source,
                         parents
                             .iter()
                             .map(|parent| (&parent.kind, parent.source.start)),
                         opener_start,
                     )
-                    .and_then(|(mut prefix, containers)| {
-                        prefix.line = opener;
-                        let context = prefix.fence(&containers)?;
-                        if context.marker != *marker || context.length != *length {
+                    .and_then(|(prefix, containers)| {
+                        let opener = prefix.fence()?;
+                        if opener.marker != *marker || opener.length != *length as usize {
                             return None;
+                        }
+                        let mut context = OpenFenceContext {
+                            marker: *marker,
+                            length: *length,
+                            list_indent: 0,
+                            quote_depth: 0,
+                            fence_indent_within_container: opener.indent,
+                        };
+                        for container in &containers {
+                            match *container {
+                                Container::Quote => context.quote_depth += 1,
+                                Container::List(width) | Container::Footnote(width) => {
+                                    context.list_indent += width;
+                                }
+                            }
                         }
                         let (mut prefix, matched) = continue_containers(&containers, line);
                         let could_start_marker = prefix.starts_with_marker(*marker);
@@ -942,13 +556,13 @@ pub(crate) fn try_fast_path(
     }
 }
 
-fn fence_ancestor_prefix<'a, 'b>(
+fn replay_container_prefix<'a, 'b>(
     source: &'a str,
     parents: impl IntoIterator<Item = (&'b NodeKind, usize)>,
     opener_start: usize,
 ) -> Option<(LinePrefix<'a>, Vec<Container>)> {
     let mut containers = Vec::new();
-    let opener = &source[opener_start..];
+    let opener = source[opener_start..].split('\n').next()?;
     let mut active_line = None;
     let mut prefix = LinePrefix::new(opener);
     for (kind, offset) in parents {
@@ -962,7 +576,8 @@ fn fence_ancestor_prefix<'a, 'b>(
         }
         let start = physical_line_start(source, offset);
         if active_line != Some(start) {
-            let (continued, matched) = continue_containers(&containers, &source[start..]);
+            let (continued, matched) =
+                continue_containers(&containers, source[start..].split('\n').next()?);
             if matched != containers.len() {
                 return None;
             }
@@ -972,10 +587,13 @@ fn fence_ancestor_prefix<'a, 'b>(
         let (container, content) = match kind {
             NodeKind::BlockQuote { .. } => (Container::Quote, prefix.quote()?),
             NodeKind::ListItem { .. } => {
-                let list = prefix.list_prefix(true)?;
-                (Container::Indent(list.indent), list.content)
+                let list = prefix.list(true)?;
+                (Container::List(list.indent), list.content)
             }
-            NodeKind::FootnoteDefinition { .. } => (Container::Footnote, prefix.footnote()?),
+            NodeKind::FootnoteDefinition { .. } => (
+                Container::Footnote(4),
+                prefix.footnote_opener(ScanMode::Markdown)?,
+            ),
             _ => unreachable!(),
         };
         containers.push(container);
@@ -1000,7 +618,7 @@ fn safe_text_line(parent: &NodeKind, line: &str, custom_blocks: &[CustomBlockSpe
                 !heading.contains(['#', '&', '\\', '_', '*', '~', '`', '[', '<'])
             }),
         NodeKind::Paragraph => {
-            let content = line.trim_start_matches([' ', '\t']);
+            let content = line.trim_start_matches(HORIZONTAL_SPACE);
             !matches!(
                 content.as_bytes().first(),
                 Some(b'<' | b'[' | b'|' | b'>' | b'#' | b'-' | b'=' | b'*' | b'+' | b'0'..=b'9')

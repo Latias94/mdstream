@@ -139,6 +139,31 @@ it("merges real source appends and drops them on a subsequent reprojection", () 
   expect(mergeUpdates(batch, stream.push(".")).textAppends).toEqual([]);
 });
 
+it("reports stable roots once even when a late definition changes them", () => {
+  const stream = open();
+  const first = stream.push("# Title\n\n[guide][docs]\n");
+  const [title, guide] = stream.roots();
+  expect(first.newlyStabilizedRoots).toEqual([title]);
+  expect(stream.getNode(guide!)?.stability).toBe("provisional");
+
+  const promotion = stream.push("\n# Witness\n");
+  expect(promotion.newlyStabilizedRoots).toEqual([guide]);
+  expect(stream.getNode(guide!)?.stability).toBe("stable");
+  const correction = stream.push("\n[docs]: /guide\n");
+  expect(correction.changedRoots).toContain(guide);
+  expect(correction.changedNodes).toContain(guide);
+  expect(correction.newlyStabilizedRoots).toEqual([]);
+
+  const finish = stream.finish();
+  expect(finish.newlyStabilizedRoots).toEqual(stream.roots().slice(2));
+  const batch = [promotion, correction, finish].reduce(mergeUpdates, first);
+  expect(batch.newlyStabilizedRoots).toEqual(stream.roots());
+  expect(stream.finish().newlyStabilizedRoots).toEqual([]);
+  const reset = stream.reset();
+  expect(reset.newlyStabilizedRoots).toEqual([]);
+  expect(mergeUpdates(batch, reset).newlyStabilizedRoots).toEqual([]);
+});
+
 it("guards disposed streams and keeps independent streams alive", async () => {
   expect(runtime.version).toBe("0.4.0");
   const first = await createStream();
@@ -168,7 +193,8 @@ it("buffers split UTF-16 surrogate pairs across JS string pushes", () => {
   const stream = open();
   const crab = "🦀";
   expect(crab.length).toBe(2);
-  stream.push(`hi ${crab[0]}`);
+  stream.push("hi ");
+  expect(stream.push(crab[0]!).newlyStabilizedRoots).toEqual([]);
   stream.push(`${crab[1]}!`);
   stream.finish();
   expect(stream.source()).toBe("hi 🦀!");

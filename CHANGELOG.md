@@ -13,6 +13,12 @@ Version numbers follow SemVer, but the public API is expected to change rapidly 
   closing line arrives, even inside a provisional list.
 - Added opt-in tail repair with UTF-8-safe source maps and no mutation of
   canonical input. Added `FreshnessKey` for host-owned asynchronous renderers.
+- Added `Update::newly_stabilized_roots` (`newlyStabilizedRoots` in TypeScript)
+  and `Document::stable_blocks()` and `provisional_blocks()` for scrollback
+  and live tail rendering.
+- Shared CommonMark container scanning in `container.rs` and split semantic
+  compilation into projection, indexing, lowering, and reconciliation modules
+  under `semantics/`.
 - Added bounded Tokio coalescing around one stream and rebuilt `@mdstream/core`
   around one Rust document per WASM stream instance.
 - Split Rust and Web releases into independent tag workflows with crates.io

@@ -24,6 +24,8 @@ export function mergeUpdates(base: Update, next: Update): Update {
   for (const id of next.changedRoots) {
     if (!removed.has(id)) roots.add(id);
   }
+  const stabilized = new Set([...base.newlyStabilizedRoots, ...next.newlyStabilizedRoots]);
+  for (const id of removed) stabilized.delete(id);
 
   const nextAppended = new Set(next.textAppends.map(({ nodeId }) => nodeId));
   const retained = base.textAppends.filter(({ nodeId }) =>
@@ -34,6 +36,7 @@ export function mergeUpdates(base: Update, next: Update): Update {
     changedNodes: [...changed].sort(compareIds),
     removedNodes: [...removed].sort(compareIds),
     changedRoots: [...roots].sort(compareIds),
+    newlyStabilizedRoots: [...stabilized].sort(compareIds),
     rootsChanged: base.rootsChanged || next.rootsChanged,
     resourcesChanged: base.resourcesChanged || next.resourcesChanged,
     textAppends,

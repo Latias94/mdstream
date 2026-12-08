@@ -24,6 +24,8 @@ try {
 
 - `push`, `flush`, `finish`, and `reset` return `Update` objects. Use
   `mergeUpdates` to combine consecutive updates before rendering.
+- `update.newlyStabilizedRoots` lists roots that just became stable. Use it to
+  append to scrollback, with `changedRoots` for later semantic corrections.
 - Walk `roots()` and each node's `children`. Use `displayText` for decoded text
   and container-stripped code. Node and resource IDs and revisions are decimal
   strings, and ranges are UTF-8 byte offsets into `source()`.

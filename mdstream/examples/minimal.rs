@@ -1,14 +1,19 @@
-use mdstream::{MdStream, NodeKind, Stability, StreamError, TailRepairOptions};
+use mdstream::{Document, MdStream, NodeKind, Stability, StreamError, TailRepairOptions, Update};
 
 fn main() -> Result<(), StreamError> {
     let mut stream = MdStream::builder()
         .tail_repair(TailRepairOptions::default())
         .build()?;
 
-    stream.push("# Preview\n\nFish &am")?;
-    stream.push("p; chips\n\n")?;
-    stream.push("- one:\n\n  ```rust\n")?;
-    stream.push("  println!(\"hi\");\n")?;
+    for chunk in [
+        "# Preview\n\nFish &am",
+        "p; chips\n\n",
+        "- one:\n\n  ```rust\n",
+        "  println!(\"hi\");\n",
+    ] {
+        let update = stream.push(chunk)?;
+        write_scrollback(stream.document(), &update);
+    }
 
     let doc = stream.document();
     let code = doc
@@ -17,8 +22,9 @@ fn main() -> Result<(), StreamError> {
         .expect("open Rust fence");
     assert!(!code.is_closed());
 
-    stream.push("  ```\n")?;
+    let update = stream.push("  ```\n")?;
     let doc = stream.document();
+    write_scrollback(doc, &update);
     let code = doc
         .nodes()
         .find(|node| node.code_language() == Some("rust"))
@@ -33,16 +39,18 @@ fn main() -> Result<(), StreamError> {
     println!("Live Rust fence:\n{body}");
     println!("Live work: {:?}", stream.metrics());
 
-    stream.finish()?;
+    let update = stream.finish()?;
     let doc = stream.document();
+    write_scrollback(doc, &update);
     assert!(doc.is_finished());
     assert!(doc.pending_source().is_empty());
+    assert!(doc.provisional_blocks().next().is_none());
     assert!(
         doc.nodes()
             .all(|node| node.stability() == Stability::Stable)
     );
 
-    let mut roots = doc.blocks();
+    let mut roots = doc.stable_blocks();
     let heading = roots.next().expect("heading");
     assert!(matches!(heading.kind, NodeKind::Heading { level: 1 }));
     let paragraph = roots.next().expect("paragraph with an entity");
@@ -56,4 +64,15 @@ fn main() -> Result<(), StreamError> {
         Some("println!(\"hi\");\n")
     );
     Ok(())
+}
+
+fn write_scrollback(doc: &Document, update: &Update) {
+    for &id in &update.newly_stabilized_roots {
+        println!(
+            "{}",
+            doc.raw_source(id)
+                .expect("newly stabilized root")
+                .trim_end()
+        );
+    }
 }

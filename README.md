@@ -129,6 +129,10 @@ getters to read the current projection and keep UI state in the host.
 - **Closure.** Use `node.is_closed()` to start work as soon as a fence closes.
   `Stability` describes whether its structure is settled in the frontier.
   Late references can still refresh settled nodes.
+- **Scrollback.** Append roots from `update.newly_stabilized_roots` (TypeScript
+  `update.newlyStabilizedRoots`) once, and redraw `document.provisional_blocks()`
+  as input arrives. Use `document.stable_blocks()` to read the settled blocks
+  in document order. Late definition corrections still appear in `changed_roots`.
 - **Derived work.** Call `document.freshness_key(id, config_version, request)`
   when scheduling work. On completion, check `key.is_current()` and compare
   `key.request_generation` with the most recent request for that node and
@@ -151,7 +155,9 @@ getters to read the current projection and keep UI state in the host.
 
 The core supports Rust 1.85. Run `cargo nextest run --workspace --all-features`
 for the test suite and `cargo test --workspace --all-features --doc` for doc
-examples. [Architecture](docs/ARCHITECTURE.md) · [Fuzzing](fuzz/README.md) ·
+examples. Core line scanning lives in `container.rs`, and `semantics/` separates
+projection, indexing, lowering, and reconciliation.
+[Architecture](docs/ARCHITECTURE.md) · [Fuzzing](fuzz/README.md) ·
 [Release checklist](RELEASE_CHECKLIST.md)
 
 ## Migrating to v0.4.0

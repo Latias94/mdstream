@@ -80,7 +80,7 @@ try {
         const u2 = stream.push("world");
         const merged = mergeUpdates(u1, u2);
         stream.dispose();
-        return runtime.version + String(merged.changedNodes.length);
+        return runtime.version + String(merged.newlyStabilizedRoots.length);
       }
     `);
     execFileSync(process.execPath, [
@@ -130,7 +130,8 @@ try {
     assert.equal(nodes().find(({ kind }) => kind.kind === "text").displayText, "A & B ");
     assert.equal(nodes().find(({ kind }) => kind.kind === "link").kind.pending, true);
     assert.equal(stream.source(), raw);
-    stream.finish();
+    const finish = stream.finish();
+    assert.deepEqual(finish.newlyStabilizedRoots, stream.roots());
     assert.equal(nodes().some(({ kind }) => kind.kind === "link"), false);
     stream.dispose();
     assert.throws(() => stream.roots(), (error) => error instanceof MdStreamError && error.code === "disposed");

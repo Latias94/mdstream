@@ -421,6 +421,13 @@ pub struct Update {
     pub changed_nodes: Vec<NodeId>,
     pub removed_nodes: Vec<NodeId>,
     pub changed_roots: Vec<NodeId>,
+    /// Top-level root IDs that transitioned into [`Stability::Stable`] during this update,
+    /// either at creation or by promotion from [`Stability::Provisional`].
+    ///
+    /// CLI and TUI hosts can use these IDs to append blocks to scrollback once and redraw the
+    /// provisional tail. A single stream update reports these IDs in document order.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub newly_stabilized_roots: Vec<NodeId>,
     pub roots_changed: bool,
     pub resources_changed: bool,
     pub text_appends: Vec<TextAppend>,
@@ -433,6 +440,7 @@ impl Update {
     pub fn is_empty(&self) -> bool {
         self.changed_nodes.is_empty()
             && self.removed_nodes.is_empty()
+            && self.newly_stabilized_roots.is_empty()
             && !self.roots_changed
             && !self.resources_changed
             && !self.is_finished
@@ -442,6 +450,8 @@ impl Update {
     /// Merge a subsequent `Update` from the same batch into `self`, preserving cumulative flags
     /// (`roots_changed`, `resources_changed`, `full_reset`) and deduplicating node IDs.
     /// A later removal or full reprojection supersedes earlier text appends for that node.
+    /// Newly stabilized roots are sorted by ID. Removals discard those IDs and a reset starts a
+    /// new batch.
     pub fn merge(&mut self, next: Update) {
         if next.full_reset {
             *self = next;
@@ -471,6 +481,13 @@ impl Update {
                 roots.insert(id);
             }
         }
+        let stabilized: BTreeSet<_> = self
+            .newly_stabilized_roots
+            .drain(..)
+            .chain(next.newly_stabilized_roots)
+            .filter(|id| !removed.contains(id))
+            .collect();
+        self.newly_stabilized_roots.extend(stabilized);
 
         if !self.text_appends.is_empty() {
             let next_appended: BTreeSet<_> = next.text_appends.iter().map(|a| a.node_id).collect();
@@ -495,6 +512,38 @@ impl Update {
 mod update_tests {
     use super::*;
     use crate::MdStream;
+
+    #[test]
+    fn merge_tracks_unique_stabilized_roots_until_removal_or_reset() {
+        let [small, removed, large] = [2, 10, u64::MAX].map(NodeId::new);
+        let mut batch = Update {
+            newly_stabilized_roots: vec![large, removed],
+            ..Update::default()
+        };
+        assert!(!batch.is_empty());
+
+        batch.merge(Update {
+            removed_nodes: vec![removed],
+            newly_stabilized_roots: vec![large, small, removed],
+            ..Update::default()
+        });
+        assert_eq!(batch.newly_stabilized_roots, [small, large]);
+
+        let reset = Update {
+            full_reset: true,
+            ..Update::default()
+        };
+        batch.merge(reset.clone());
+        assert!(batch.newly_stabilized_roots.is_empty());
+
+        let mut next_session = reset;
+        next_session.merge(Update {
+            newly_stabilized_roots: vec![small],
+            ..Update::default()
+        });
+        batch.merge(next_session);
+        assert_eq!(batch.newly_stabilized_roots, [small]);
+    }
 
     #[test]
     fn merge_drops_append_to_removed_text_leaf() {
@@ -621,6 +670,18 @@ impl Document {
     /// Convenience iterator over top-level block [`Node`]s in document order.
     pub fn blocks(&self) -> impl Iterator<Item = &Node> {
         self.roots.iter().filter_map(|id| self.nodes.get(id))
+    }
+
+    /// Top-level blocks whose structure has settled ([`Stability::Stable`]) in document order.
+    pub fn stable_blocks(&self) -> impl Iterator<Item = &Node> {
+        self.blocks()
+            .filter(|node| node.stability == Stability::Stable)
+    }
+
+    /// Top-level blocks still inside the mutable streaming frontier ([`Stability::Provisional`]).
+    pub fn provisional_blocks(&self) -> impl Iterator<Item = &Node> {
+        self.blocks()
+            .filter(|node| node.stability == Stability::Provisional)
     }
 
     pub fn node(&self, id: NodeId) -> Option<&Node> {

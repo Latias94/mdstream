@@ -11,9 +11,10 @@
 
 `MdStream` owns a `Document` and the state needed to extend its projection. The
 host reads the document by reference and receives an owned `Update` from each
-successful mutation. Updates report changed and removed nodes, root and resource
-changes, source-backed text appends, and the remaining pending range. A host
-can use these hints to invalidate views and read the current document.
+successful mutation. Updates report changed and removed nodes, newly stabilized
+roots, root and resource changes, source-backed text appends, and the remaining
+pending range. A host can use these hints to invalidate views and read the
+current document.
 
 The document retains canonical UTF-8 source with CRLF and lone CR normalized
 to LF. The engine holds a trailing CR until it sees the next chunk or reaches
@@ -43,11 +44,14 @@ an extendable suffix. A root freezes once its successor provides enough syntax
 context to parse it independently. The compiler can reproject a frozen root
 when a definition it depends on changes.
 
-The scanner interprets indentation in columns with four-column tab stops.
-Its code fence context tracks marker, length, and enclosing list, blockquote,
-and footnote prefixes. Completing a valid nested closer updates the fence
-while its parent container can still accept input. This covers the indented
-list fence in [issue #3](https://github.com/Latias94/mdstream/issues/3).
+### `container`
+
+`container.rs` shares CommonMark container and fence scanning across
+`frontier`, `custom`, and `repair`. It interprets indentation in columns with
+four-column tab stops. Fence context tracks marker, length, and enclosing list,
+blockquote, and footnote prefixes. Completing a valid nested closer updates the
+fence while its parent container can still accept input. This covers the
+indented list fence in [issue #3](https://github.com/Latias94/mdstream/issues/3).
 
 ### `custom`
 
@@ -70,13 +74,17 @@ zero-width insertion anchor. Mapping a repaired offset or range snaps the
 result to UTF-8 boundaries in the raw slice. Document ranges and source remain
 canonical through repair, and finalization runs with repair disabled.
 
-### `semantics`
+### `semantics/`
 
-`pulldown-cmark` supplies CommonMark parsing with enabled GFM extensions.
-The compiler turns parser events, custom matches, and definitions into typed
-nodes and shared resources. A reverse dependency index lets late link,
-footnote, and citation definitions refresh the roots that reference them. Work
-and limit checks are staged before the compiler applies its document patch.
+- `mod.rs` coordinates compilation, selects roots for late corrections, and
+  commits patches after limit checks.
+- `index.rs` maintains definitions, reverse dependencies, and shared
+  resources. Late link, footnote, and citation definitions can refresh the
+  roots that reference them.
+- `lower.rs` turns `pulldown-cmark` events and custom matches into draft trees
+  with canonical source and semantic body ranges.
+- `reconcile.rs` matches drafts to existing IDs and stages node writes,
+  input revisions, and root stability transitions.
 
 ## Closure and text
 
@@ -85,6 +93,14 @@ and limit checks are staged before the compiler applies its document patch.
 semantic changes still possible. `Node::is_closed()` answers the node-local
 closure question. A closed fence can appear inside a provisional list, and a
 fence that reaches EOF without a closing delimiter can be stable.
+
+`Document::stable_blocks()` and `Document::provisional_blocks()` iterate
+top-level blocks in document order without allocating. Each stream update's
+`newly_stabilized_roots` reports roots created or promoted to stable in document
+order, including the final promotions on `finish()`. Late semantic corrections
+to settled roots still appear in `changed_roots` and `changed_nodes`. Merging
+updates deduplicates and sorts stabilization IDs numerically, drops removed IDs,
+and clears the list on reset.
 
 `Node::source` covers the source span and `Node::body` selects its body. Both
 are byte ranges into canonical source. `Document::raw_source()` returns the

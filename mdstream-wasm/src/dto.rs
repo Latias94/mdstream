@@ -183,6 +183,7 @@ pub(super) struct UpdateDto {
     pub(super) changed_nodes: Vec<String>,
     removed_nodes: Vec<String>,
     changed_roots: Vec<String>,
+    pub(super) newly_stabilized_roots: Vec<String>,
     roots_changed: bool,
     resources_changed: bool,
     pub(super) text_appends: Vec<TextAppendDto>,
@@ -204,6 +205,7 @@ impl From<Update> for UpdateDto {
             changed_nodes: decimal_ids(&update.changed_nodes),
             removed_nodes: decimal_ids(&update.removed_nodes),
             changed_roots: decimal_ids(&update.changed_roots),
+            newly_stabilized_roots: decimal_ids(&update.newly_stabilized_roots),
             roots_changed: update.roots_changed,
             resources_changed: update.resources_changed,
             text_appends: update
