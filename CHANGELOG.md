@@ -3,9 +3,11 @@
 This project follows a pragmatic changelog format during early development.
 Version numbers follow SemVer, but the public API is expected to change rapidly until `1.0`.
 
-## Unreleased
+## 0.2.1
 
-- TBD
+Highlights:
+- Bugfix: track nested fenced code blocks inside list items and blockquotes so indented closing fences (e.g. ``  ``` ``) no longer mis-trigger a new top-level code fence that swallows subsequent list items (fixes #3).
+- CI/Release: query the exact crates.io version endpoint during patch publishing so backport releases do not stall on newer minor versions.
 
 ## 0.2.0
 

@@ -18,6 +18,25 @@ use crate::reference::extract_reference_definition_label;
 use crate::transform::{PendingTransformInput, PendingTransformer};
 use crate::types::{Block, BlockId, BlockKind, BlockStatus, PendingBlockRef, Update, UpdateRef};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NestedFenceState {
+    fence_char: char,
+    fence_len: usize,
+    /// Minimum column required to remain inside the enclosing list item (`0` if not in a list).
+    list_indent: usize,
+    /// Number of blockquote `>` prefixes required to remain inside the enclosing blockquote.
+    quote_depth: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ContainerState {
+    list_indents: Vec<usize>,
+    nested_fence: Option<NestedFenceState>,
+    /// True right after a nested fenced code block explicitly closed, so a non-indented
+    /// (or non-quoted) line cannot lazily continue the closed code block.
+    just_closed_fence: bool,
+}
+
 #[derive(Debug, Clone)]
 enum BlockMode {
     Unknown,
@@ -32,8 +51,8 @@ enum BlockMode {
         plugin_index: usize,
         started: bool,
     },
-    List,
-    BlockQuote,
+    List(ContainerState),
+    BlockQuote(ContainerState),
     HtmlBlock {
         stack: Vec<String>,
         in_comment: bool,
@@ -195,6 +214,566 @@ fn is_list_item_start(line: &str) -> bool {
                 && (bytes[i + 1] == b' ' || bytes[i + 1] == b'\t')
         }
         _ => false,
+    }
+}
+
+fn leading_indent_cols_from(line: &str, base_col: usize, initial_virtual_spaces: usize) -> usize {
+    let mut col = base_col + initial_virtual_spaces;
+    for b in line.bytes() {
+        match b {
+            b' ' => col += 1,
+            b'\t' => col += 4 - (col % 4),
+            _ => break,
+        }
+    }
+    col - base_col
+}
+
+fn leading_indent_cols(line: &str) -> usize {
+    leading_indent_cols_from(line, 0, 0)
+}
+
+/// Strip `target_cols` columns of leading indentation starting from absolute column `base_col`
+/// (with `initial_virtual_spaces` already buffered from a partially consumed tab).
+/// Returns `Some((rest, extra_spaces))` if at least `target_cols` columns of whitespace exist.
+fn strip_indent_cols_from(
+    line: &str,
+    base_col: usize,
+    initial_virtual_spaces: usize,
+    target_cols: usize,
+) -> Option<(&str, usize)> {
+    if target_cols == 0 {
+        return Some((line, initial_virtual_spaces));
+    }
+    if initial_virtual_spaces >= target_cols {
+        return Some((line, initial_virtual_spaces - target_cols));
+    }
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut col = base_col + initial_virtual_spaces;
+    let goal = base_col + target_cols;
+    while i < bytes.len() && col < goal {
+        match bytes[i] {
+            b' ' => {
+                col += 1;
+                i += 1;
+            }
+            b'\t' => {
+                let next_col = col + (4 - (col % 4));
+                i += 1;
+                if next_col >= goal {
+                    return Some((&line[i..], next_col - goal));
+                }
+                col = next_col;
+            }
+            _ => return None,
+        }
+    }
+    if col >= goal {
+        Some((&line[i..], col - goal))
+    } else {
+        None
+    }
+}
+
+/// Strip up to `max_depth` leading CommonMark blockquote `>` prefixes starting from absolute
+/// column `base_col` (with `initial_virtual_spaces` virtual spaces).
+/// Returns `(depth, rest, next_base_col, virtual_spaces)` where `next_base_col` is the exact
+/// absolute column of the logical container start (`next_base_col + virtual_spaces` is `rest`'s
+/// actual column).
+fn strip_blockquote_prefixes_at(
+    line: &str,
+    base_col: usize,
+    initial_virtual_spaces: usize,
+    max_depth: Option<usize>,
+) -> (usize, &str, usize, usize) {
+    let mut depth = 0usize;
+    let mut rest = line;
+    let mut col = base_col;
+    let mut virtual_spaces = initial_virtual_spaces;
+
+    while max_depth.is_none_or(|limit| depth < limit) {
+        let mut spaces = virtual_spaces;
+        let bytes = rest.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() && spaces < 4 {
+            match bytes[i] {
+                b' ' => {
+                    spaces += 1;
+                    i += 1;
+                }
+                b'\t' => {
+                    let tab_width = 4 - ((col + spaces) % 4);
+                    if spaces + tab_width > 3 {
+                        break;
+                    }
+                    spaces += tab_width;
+                    i += 1;
+                }
+                _ => break,
+            }
+        }
+        if spaces <= 3 && i < bytes.len() && bytes[i] == b'>' {
+            depth += 1;
+            let col_after_gt = col + spaces + 1;
+            i += 1;
+            let mut next_col = col_after_gt;
+            let mut next_virtual = 0usize;
+            if i < bytes.len() {
+                match bytes[i] {
+                    b' ' => {
+                        next_col += 1;
+                        i += 1;
+                    }
+                    b'\t' => {
+                        let tab_width = 4 - (col_after_gt % 4);
+                        next_col += 1;
+                        next_virtual = tab_width.saturating_sub(1);
+                        i += 1;
+                    }
+                    _ => {}
+                }
+            }
+            col = next_col;
+            virtual_spaces = next_virtual;
+            rest = &rest[i..];
+        } else {
+            break;
+        }
+    }
+
+    (depth, rest, col, virtual_spaces)
+}
+
+/// Parse a list item marker at the start of `line` at absolute column `base_col` (with
+/// `initial_virtual_spaces`). Enforces CommonMark's 0..=3 relative leading spaces rule.
+/// Returns `(rel_content_indent_cols, rest_after_marker, next_base_col, extra_virtual_spaces)`.
+fn parse_list_marker_cols(
+    line: &str,
+    base_col: usize,
+    initial_virtual_spaces: usize,
+) -> Option<(usize, &str, usize, usize)> {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut col = base_col + initial_virtual_spaces;
+    while i < bytes.len() {
+        match bytes[i] {
+            b' ' => {
+                col += 1;
+                i += 1;
+            }
+            b'\t' => {
+                col += 4 - (col % 4);
+                i += 1;
+            }
+            _ => break,
+        }
+    }
+    if i >= bytes.len() {
+        return None;
+    }
+    // CommonMark: a list marker can be preceded by at most 3 spaces relative to its container.
+    if col - base_col > 3 {
+        return None;
+    }
+
+    let marker_start = i;
+    let marker_end = match bytes[i] {
+        b'-' | b'+' | b'*' => i + 1,
+        b'0'..=b'9' => {
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_digit() && j - i < 9 {
+                j += 1;
+            }
+            if j == i || j >= bytes.len() || (bytes[j] != b'.' && bytes[j] != b')') {
+                return None;
+            }
+            j + 1
+        }
+        _ => return None,
+    };
+
+    let marker_width = marker_end - marker_start;
+    let col_after_marker = col + marker_width;
+
+    // Require whitespace (or end of line for empty list item) after marker.
+    if marker_end == bytes.len() {
+        let content_abs = col_after_marker + 1;
+        return Some((content_abs - base_col, "", content_abs, 0));
+    }
+    if bytes[marker_end] != b' ' && bytes[marker_end] != b'\t' {
+        return None;
+    }
+
+    let mut k = marker_end;
+    let mut ws_col = col_after_marker;
+    while k < bytes.len() {
+        match bytes[k] {
+            b' ' => {
+                ws_col += 1;
+                k += 1;
+            }
+            b'\t' => {
+                ws_col += 4 - (ws_col % 4);
+                k += 1;
+            }
+            _ => break,
+        }
+    }
+    let ws_width = ws_col - col_after_marker;
+    if k == bytes.len() || ws_width > 4 {
+        // Empty item or indented code block immediately after marker: content indent is marker + 1.
+        let content_abs = col_after_marker + 1;
+        let (rest, extra) = strip_indent_cols_from(&line[marker_end..], col_after_marker, 0, 1)
+            .unwrap_or((&line[marker_end..], 0));
+        Some((content_abs - base_col, rest, content_abs, extra))
+    } else {
+        Some((ws_col - base_col, &line[k..], ws_col, 0))
+    }
+}
+
+fn parse_fence_opener_with_spaces(
+    line: &str,
+    base_col: usize,
+    initial_virtual_spaces: usize,
+) -> Option<(char, usize)> {
+    let mut spaces = initial_virtual_spaces;
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && spaces < 4 {
+        match bytes[i] {
+            b' ' => {
+                spaces += 1;
+                i += 1;
+            }
+            b'\t' => {
+                spaces += 4 - ((base_col + spaces) % 4);
+                i += 1;
+            }
+            _ => break,
+        }
+    }
+    if spaces > 3 {
+        return None;
+    }
+    let rem = &bytes[i..];
+    if rem.len() < 3 {
+        return None;
+    }
+    let ch = rem[0] as char;
+    if ch != '`' && ch != '~' {
+        return None;
+    }
+    let mut len = 0usize;
+    while len < rem.len() && rem[len] == rem[0] {
+        len += 1;
+    }
+    if len < 3 {
+        return None;
+    }
+    // CommonMark: info strings for backtick code blocks cannot contain backticks.
+    if ch == '`' && rem[len..].contains(&b'`') {
+        return None;
+    }
+    Some((ch, len))
+}
+
+fn is_fence_closer_with_spaces(
+    line: &str,
+    base_col: usize,
+    initial_virtual_spaces: usize,
+    fence_char: char,
+    fence_len: usize,
+) -> bool {
+    let mut spaces = initial_virtual_spaces;
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && spaces < 4 {
+        match bytes[i] {
+            b' ' => {
+                spaces += 1;
+                i += 1;
+            }
+            b'\t' => {
+                spaces += 4 - ((base_col + spaces) % 4);
+                i += 1;
+            }
+            _ => break,
+        }
+    }
+    if spaces > 3 {
+        return false;
+    }
+    let s = line[i..].trim_end_matches([' ', '\t']);
+    let mut count = 0usize;
+    for c in s.chars() {
+        if c != fence_char {
+            return false;
+        }
+        count += 1;
+    }
+    count >= fence_len
+}
+
+impl ContainerState {
+    fn active_list_indent(&self) -> usize {
+        self.list_indents.last().copied().unwrap_or(0)
+    }
+
+    fn min_list_indent(&self) -> usize {
+        self.list_indents.first().copied().unwrap_or(0)
+    }
+
+    fn pop_list_indents_for_col(&mut self, col: usize) {
+        while let Some(&top) = self.list_indents.last() {
+            if col < top {
+                self.list_indents.pop();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Check whether `curr` stays inside an active nested fence or exits after a just-closed fence
+    /// (for `BlockMode::List`). Returns `Some(is_boundary)` when handled definitively.
+    fn list_nested_fence_boundary(&self, curr: &str, is_incomplete_tail: bool) -> Option<bool> {
+        if let Some(fence) = self.nested_fence {
+            if is_empty_line(curr) {
+                return Some(false);
+            }
+            if let Some((after_list, extra_ws)) =
+                strip_indent_cols_from(curr, 0, 0, fence.list_indent)
+            {
+                let (q_depth, _, _, _) = strip_blockquote_prefixes_at(
+                    after_list,
+                    fence.list_indent,
+                    extra_ws,
+                    Some(fence.quote_depth),
+                );
+                if q_depth >= fence.quote_depth {
+                    return Some(false);
+                }
+            }
+            // Still indented inside an enclosing outer list item (exiting an inner nested list's
+            // fence returns to the outer list item rather than ending the entire List block).
+            let min_indent = self.min_list_indent();
+            if min_indent > 0 && leading_indent_cols(curr) >= min_indent {
+                return Some(false);
+            }
+            // Dedented below the outermost list item: a sibling list item (or streaming prefix on
+            // an incomplete tail line) keeps the same List block open; anything else exits it.
+            let is_sibling =
+                is_list_item_start(curr) || (is_incomplete_tail && is_list_item_start_prefix(curr));
+            return Some(!is_sibling);
+        }
+
+        if self.just_closed_fence && !is_empty_line(curr) {
+            let min_indent = self.min_list_indent();
+            if min_indent > 0 && leading_indent_cols(curr) >= min_indent {
+                return Some(false);
+            }
+            let is_sibling =
+                is_list_item_start(curr) || (is_incomplete_tail && is_list_item_start_prefix(curr));
+            return Some(!is_sibling);
+        }
+
+        None
+    }
+
+    /// Check whether `curr` stays inside an active nested fence or exits after a just-closed fence
+    /// (for `BlockMode::BlockQuote`). Returns `Some(is_boundary)` when handled definitively.
+    fn blockquote_nested_fence_boundary(&self, curr: &str) -> Option<bool> {
+        if self.nested_fence.is_some() {
+            if is_empty_line(curr) {
+                return Some(false);
+            }
+            // As long as the outermost blockquote `>` is still present, stay in BlockQuote;
+            // inner nested-quote/list fence closure is handled on completed lines in update.
+            let (q_depth, _, _, _) = strip_blockquote_prefixes_at(curr, 0, 0, Some(1));
+            return Some(q_depth == 0);
+        }
+
+        if self.just_closed_fence && !is_empty_line(curr) {
+            let (q_depth, _, _, _) = strip_blockquote_prefixes_at(curr, 0, 0, Some(1));
+            return Some(q_depth == 0);
+        }
+
+        None
+    }
+
+    fn update_list_line(&mut self, line: &str) {
+        if is_empty_line(line) {
+            self.just_closed_fence = false;
+            return;
+        }
+
+        // If a nested fence is open, check continuation/closure first.
+        if let Some(fence) = self.nested_fence {
+            if let Some((after_list, extra_ws)) =
+                strip_indent_cols_from(line, 0, 0, fence.list_indent)
+            {
+                let (q_depth, after_quote, q_col, q_ws) = strip_blockquote_prefixes_at(
+                    after_list,
+                    fence.list_indent,
+                    extra_ws,
+                    Some(fence.quote_depth),
+                );
+                if q_depth >= fence.quote_depth {
+                    if is_fence_closer_with_spaces(
+                        after_quote,
+                        q_col,
+                        q_ws,
+                        fence.fence_char,
+                        fence.fence_len,
+                    ) {
+                        self.nested_fence = None;
+                        self.just_closed_fence = true;
+                    }
+                    return;
+                }
+            }
+            // Dedented out of the fence's container (e.g. sibling list item or outer list item):
+            // close nested fence and fall through to process this line as normal list content.
+            self.nested_fence = None;
+        }
+
+        self.just_closed_fence = false;
+        let col = leading_indent_cols(line);
+        let min_indent = self.min_list_indent();
+        // Preserve active item indent across lazy paragraph continuation lines (col < min_indent
+        // without a new list item marker), so subsequent indented fences still bind to the item.
+        if !self.list_indents.is_empty() && col < min_indent && !is_list_item_start(line) {
+            return;
+        }
+
+        self.pop_list_indents_for_col(col);
+
+        // Strip any remaining active outer list indent before inspecting nested list markers/fences.
+        let base_indent = self.active_list_indent();
+        let (after_base, extra_ws) =
+            strip_indent_cols_from(line, 0, 0, base_indent).unwrap_or((line, 0));
+
+        // Check for a list item marker (either a sibling at outer level or a nested list item).
+        if let Some((rel_content_indent, rest_after_marker, marker_col, marker_ws)) =
+            parse_list_marker_cols(after_base, base_indent, extra_ws)
+        {
+            let abs_content_indent = base_indent + rel_content_indent;
+            self.list_indents.push(abs_content_indent);
+
+            // A fenced code block can start on the very same line as the list marker (`- ```cpp`).
+            let (q_depth, after_quote, q_col, q_ws) =
+                strip_blockquote_prefixes_at(rest_after_marker, marker_col, marker_ws, None);
+            if let Some((fence_char, fence_len)) =
+                parse_fence_opener_with_spaces(after_quote, q_col, q_ws)
+            {
+                self.nested_fence = Some(NestedFenceState {
+                    fence_char,
+                    fence_len,
+                    list_indent: abs_content_indent,
+                    quote_depth: q_depth,
+                });
+            }
+            return;
+        }
+
+        // Otherwise, if indented inside an active list item, check for a nested fenced code block.
+        if base_indent > 0 {
+            let (q_depth, after_quote, q_col, q_ws) =
+                strip_blockquote_prefixes_at(after_base, base_indent, extra_ws, None);
+            if let Some((fence_char, fence_len)) =
+                parse_fence_opener_with_spaces(after_quote, q_col, q_ws)
+            {
+                self.nested_fence = Some(NestedFenceState {
+                    fence_char,
+                    fence_len,
+                    list_indent: base_indent,
+                    quote_depth: q_depth,
+                });
+            }
+        }
+    }
+
+    fn update_blockquote_line(&mut self, line: &str) {
+        if is_empty_line(line) {
+            self.just_closed_fence = false;
+            return;
+        }
+
+        if let Some(fence) = self.nested_fence {
+            let (q_depth, rest, q_col, extra_ws) =
+                strip_blockquote_prefixes_at(line, 0, 0, Some(fence.quote_depth));
+            if q_depth >= fence.quote_depth {
+                if is_empty_line(rest) {
+                    return;
+                }
+                if let Some((after_list, ws)) =
+                    strip_indent_cols_from(rest, q_col, extra_ws, fence.list_indent)
+                {
+                    if is_fence_closer_with_spaces(
+                        after_list,
+                        q_col + fence.list_indent,
+                        ws,
+                        fence.fence_char,
+                        fence.fence_len,
+                    ) {
+                        self.nested_fence = None;
+                        self.just_closed_fence = true;
+                    }
+                    return;
+                }
+            }
+            // Container exited: implicitly close nested fence and continue processing.
+            self.nested_fence = None;
+        }
+
+        self.just_closed_fence = false;
+        let (q_depth, rest, q_col, extra_ws) = strip_blockquote_prefixes_at(line, 0, 0, None);
+        if q_depth == 0 || is_empty_line(rest) {
+            return;
+        }
+
+        let inner_col = leading_indent_cols_from(rest, q_col, extra_ws);
+        let min_indent = self.min_list_indent();
+        let has_list_marker = parse_list_marker_cols(rest, q_col, extra_ws).is_some();
+        if !self.list_indents.is_empty() && inner_col < min_indent && !has_list_marker {
+            return;
+        }
+
+        self.pop_list_indents_for_col(inner_col);
+
+        let base_indent = self.active_list_indent();
+        let (after_base, ws_after_base) =
+            strip_indent_cols_from(rest, q_col, extra_ws, base_indent).unwrap_or((rest, extra_ws));
+        let base_col = q_col + base_indent;
+
+        if let Some((rel_content_indent, rest_after_marker, marker_col, marker_ws)) =
+            parse_list_marker_cols(after_base, base_col, ws_after_base)
+        {
+            let abs_content_indent = base_indent + rel_content_indent;
+            self.list_indents.push(abs_content_indent);
+            if let Some((fence_char, fence_len)) =
+                parse_fence_opener_with_spaces(rest_after_marker, marker_col, marker_ws)
+            {
+                self.nested_fence = Some(NestedFenceState {
+                    fence_char,
+                    fence_len,
+                    list_indent: abs_content_indent,
+                    quote_depth: q_depth,
+                });
+            }
+            return;
+        }
+
+        if let Some((fence_char, fence_len)) =
+            parse_fence_opener_with_spaces(after_base, base_col, ws_after_base)
+        {
+            self.nested_fence = Some(NestedFenceState {
+                fence_char,
+                fence_len,
+                list_indent: base_indent,
+                quote_depth: q_depth,
+            });
+        }
     }
 }
 
@@ -491,10 +1070,10 @@ impl MdStream {
             return BlockMode::FootnoteDefinition;
         }
         if is_blockquote_start(line) {
-            return BlockMode::BlockQuote;
+            return BlockMode::BlockQuote(ContainerState::default());
         }
         if is_list_item_start(line) {
-            return BlockMode::List;
+            return BlockMode::List(ContainerState::default());
         }
         if let Some((stack, in_comment)) = html_block_start_state(line) {
             return BlockMode::HtmlBlock { stack, in_comment };
@@ -514,8 +1093,8 @@ impl MdStream {
             BlockMode::ThematicBreak => BlockKind::ThematicBreak,
             BlockMode::CodeFence { .. } => BlockKind::CodeFence,
             BlockMode::CustomBoundary { .. } => BlockKind::Unknown,
-            BlockMode::List => BlockKind::List,
-            BlockMode::BlockQuote => BlockKind::BlockQuote,
+            BlockMode::List(_) => BlockKind::List,
+            BlockMode::BlockQuote(_) => BlockKind::BlockQuote,
             BlockMode::HtmlBlock { .. } => BlockKind::HtmlBlock,
             BlockMode::Table => BlockKind::Table,
             BlockMode::MathBlock { .. } => BlockKind::MathBlock,
@@ -651,7 +1230,7 @@ impl MdStream {
         let (boundary, next_mode) = {
             let prev = self.line_str(line_index - 1);
             let curr = self.line_str(line_index);
-            let boundary = self.is_new_block_boundary(prev, curr, line_index);
+            let boundary = self.is_new_block_boundary(prev, curr, line_index, false);
             let next_mode = if boundary {
                 Some(self.start_mode_for_line(curr))
             } else {
@@ -696,7 +1275,7 @@ impl MdStream {
         let boundary = {
             let prev = self.line_str(last - 1);
             let curr = self.line_str(last);
-            self.is_new_block_boundary(prev, curr, last)
+            self.is_new_block_boundary(prev, curr, last, true)
         };
 
         if boundary {
@@ -705,7 +1284,20 @@ impl MdStream {
         }
     }
 
-    fn is_new_block_boundary(&self, prev: &str, curr: &str, curr_line_index: usize) -> bool {
+    fn has_open_nested_fence(&self) -> bool {
+        match &self.current_mode {
+            BlockMode::List(state) | BlockMode::BlockQuote(state) => state.nested_fence.is_some(),
+            _ => false,
+        }
+    }
+
+    fn is_new_block_boundary(
+        &self,
+        prev: &str,
+        curr: &str,
+        curr_line_index: usize,
+        is_incomplete_tail: bool,
+    ) -> bool {
         // Never split inside fenced code blocks.
         if let BlockMode::CodeFence { .. } = self.current_mode {
             return false;
@@ -724,6 +1316,17 @@ impl MdStream {
             }
         }
 
+        if let BlockMode::List(state) = &self.current_mode {
+            if let Some(boundary) = state.list_nested_fence_boundary(curr, is_incomplete_tail) {
+                return boundary;
+            }
+        }
+        if let BlockMode::BlockQuote(state) = &self.current_mode {
+            if let Some(boundary) = state.blockquote_nested_fence_boundary(curr) {
+                return boundary;
+            }
+        }
+
         // Footnote definition: continuation lines should remain in the same block.
         if let BlockMode::FootnoteDefinition = self.current_mode {
             if is_empty_line(curr) || is_footnote_continuation(curr) {
@@ -739,12 +1342,15 @@ impl MdStream {
             // is the source of truth for whether we're inside a list/quote container.
             let block_start_mode =
                 self.start_mode_for_line(self.line_str(self.current_block_start_line));
-            let in_list = matches!(self.current_mode, BlockMode::List)
-                || matches!(block_start_mode, BlockMode::List);
-            let in_blockquote = matches!(self.current_mode, BlockMode::BlockQuote)
-                || matches!(block_start_mode, BlockMode::BlockQuote);
+            let in_list = matches!(self.current_mode, BlockMode::List(_))
+                || matches!(block_start_mode, BlockMode::List(_));
+            let in_blockquote = matches!(self.current_mode, BlockMode::BlockQuote(_))
+                || matches!(block_start_mode, BlockMode::BlockQuote(_));
             // Lists can legally contain blank lines between items and within an item's continuation.
-            if in_list && (is_list_continuation(curr) || is_list_item_start_prefix(curr)) {
+            if in_list
+                && (is_list_continuation(curr)
+                    || (is_incomplete_tail && is_list_item_start_prefix(curr)))
+            {
                 return false;
             }
             // Blockquotes can continue after blank lines only if the marker is present.
@@ -763,6 +1369,15 @@ impl MdStream {
             return false;
         }
 
+        // Indented content inside an active list item (e.g. `- one:\n  ```cpp`) belongs to the
+        // list container rather than interrupting it as a new top-level block.
+        if let BlockMode::List(state) = &self.current_mode {
+            let min_indent = state.min_list_indent();
+            if min_indent > 0 && leading_indent_cols(curr) >= min_indent {
+                return false;
+            }
+        }
+
         // Certain block starters can interrupt paragraphs/lists/quotes.
         if is_heading(curr) || is_thematic_break(curr) {
             return true;
@@ -778,13 +1393,13 @@ impl MdStream {
         }
         if is_blockquote_start(curr)
             && !is_blockquote_start(prev)
-            && !matches!(self.current_mode, BlockMode::BlockQuote)
+            && !matches!(self.current_mode, BlockMode::BlockQuote(_))
         {
             return true;
         }
         if is_list_item_start(curr)
             && !is_list_item_start(prev)
-            && !matches!(self.current_mode, BlockMode::List)
+            && !matches!(self.current_mode, BlockMode::List(_))
         {
             return true;
         }
@@ -901,8 +1516,11 @@ impl MdStream {
             BlockMode::FootnoteDefinition => {
                 // Continuation handled by boundary logic.
             }
-            BlockMode::List | BlockMode::BlockQuote => {
-                // Conservative: rely on boundary logic on next line arrival.
+            BlockMode::List(state) => {
+                state.update_list_line(line);
+            }
+            BlockMode::BlockQuote(state) => {
+                state.update_blockquote_line(line);
             }
             BlockMode::Heading | BlockMode::ThematicBreak => {}
         }
@@ -1015,7 +1633,11 @@ impl MdStream {
         }
         let display = {
             let raw = &self.buffer[raw_start..];
-            terminate_markdown(raw, &self.opts.terminator)
+            if self.has_open_nested_fence() {
+                raw.to_string()
+            } else {
+                terminate_markdown(raw, &self.opts.terminator)
+            }
         };
         let display = self.transform_pending_display_at(kind, raw_start, display);
         self.pending_display_cache = Some(display);
@@ -1095,7 +1717,11 @@ impl MdStream {
         } else {
             Self::kind_for_mode(&self.current_mode)
         };
-        let mut display = terminate_markdown(&raw, &self.opts.terminator);
+        let mut display = if self.has_open_nested_fence() {
+            raw.clone()
+        } else {
+            terminate_markdown(&raw, &self.opts.terminator)
+        };
         display = self.transform_pending_display(kind, &raw, display);
         Some(Block {
             id: self.current_block_id,

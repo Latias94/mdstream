@@ -449,11 +449,7 @@ fn should_skip_asterisk(text: &str, index: usize) -> bool {
         }
     }
 
-    if is_list_marker_at(text, index) {
-        return true;
-    }
-
-    false
+    is_list_marker_at(text, index)
 }
 
 fn count_single_asterisks(text: &str) -> usize {
