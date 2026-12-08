@@ -93,8 +93,7 @@ impl MdStream {
         if self.doc.finished {
             return Err(StreamError::Finished);
         }
-        self.compiler.metrics.push_calls += 1;
-        let normalized = self.normalize_chunk(chunk);
+        let (normalized, pending_cr) = self.normalize_chunk(chunk);
         let projected = self.doc.source.len().saturating_add(normalized.len());
         if projected > self.compiler.limits.max_source_bytes {
             return Err(StreamError::LimitExceeded {
@@ -104,6 +103,8 @@ impl MdStream {
             });
         }
         if normalized.is_empty() {
+            self.pending_cr = pending_cr;
+            self.compiler.metrics.push_calls += 1;
             return Ok(Update {
                 pending_range: self.doc.pending_range(),
                 ..Update::default()
@@ -115,7 +116,11 @@ impl MdStream {
             .compiler
             .compile_push(&mut self.doc, prev_len, &normalized)
         {
-            Ok(update) => Ok(update),
+            Ok(update) => {
+                self.pending_cr = pending_cr;
+                self.compiler.metrics.push_calls += 1;
+                Ok(update)
+            }
             Err(err) => {
                 self.doc.source.truncate(prev_len);
                 Err(err)
@@ -140,8 +145,9 @@ impl MdStream {
                 ..Update::default()
             });
         }
+        let update = self.compiler.compile_flush(&mut self.doc)?;
         self.compiler.metrics.flush_calls += 1;
-        self.compiler.compile_flush(&mut self.doc)
+        Ok(update)
     }
 
     /// Finalize the document, flushing trailing `\r`, running the authoritative final pass without
@@ -154,8 +160,9 @@ impl MdStream {
                 ..Update::default()
             });
         }
+        let prev_len = self.doc.source.len();
         if self.pending_cr {
-            let projected = self.doc.source.len().saturating_add(1);
+            let projected = prev_len.saturating_add(1);
             if projected > self.compiler.limits.max_source_bytes {
                 return Err(StreamError::LimitExceeded {
                     kind: LimitKind::SourceBytes,
@@ -163,10 +170,18 @@ impl MdStream {
                     actual: projected,
                 });
             }
-            self.pending_cr = false;
             self.doc.source.push('\n');
         }
-        self.compiler.compile_finish(&mut self.doc)
+        match self.compiler.compile_finish(&mut self.doc) {
+            Ok(update) => {
+                self.pending_cr = false;
+                Ok(update)
+            }
+            Err(err) => {
+                self.doc.source.truncate(prev_len);
+                Err(err)
+            }
+        }
     }
 
     /// Reset the stream to a clean empty document in a successor session generation.
@@ -183,14 +198,16 @@ impl MdStream {
         }
     }
 
-    fn normalize_chunk(&mut self, chunk: &str) -> String {
+    fn normalize_chunk(&self, chunk: &str) -> (String, bool) {
+        if chunk.is_empty() {
+            return (String::new(), self.pending_cr);
+        }
         if !self.pending_cr && !chunk.as_bytes().contains(&b'\r') {
-            return chunk.to_string();
+            return (chunk.to_string(), false);
         }
         let mut out = String::with_capacity(chunk.len() + usize::from(self.pending_cr));
         let mut chars = chunk.chars().peekable();
         if self.pending_cr {
-            self.pending_cr = false;
             if chars.peek() == Some(&'\n') {
                 chars.next();
             }
@@ -202,7 +219,7 @@ impl MdStream {
                     chars.next();
                     out.push('\n');
                 } else if chars.peek().is_none() {
-                    self.pending_cr = true;
+                    return (out, true);
                 } else {
                     out.push('\n');
                 }
@@ -210,6 +227,6 @@ impl MdStream {
                 out.push(ch);
             }
         }
-        out
+        (out, false)
     }
 }
