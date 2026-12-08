@@ -1,4 +1,11 @@
-use std::{fmt, future::pending};
+use std::{
+    fmt,
+    future::pending,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use mdstream::{Document, MdStream, StreamError, StreamMetrics, Update};
 use tokio::{
@@ -12,7 +19,7 @@ use crate::{ChunkCoalescer, CoalescerOptions};
 /// Channel capacity and batching policy for [`spawn_stream`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamActorOptions {
-    /// Capacity of each bounded channel (commands and updates). Defaults to 64.
+    /// Capacity of each bounded channel (commands, inspects, and updates). Defaults to 64.
     pub channel_capacity: usize,
     pub coalescer: CoalescerOptions,
 }
@@ -56,7 +63,8 @@ impl std::error::Error for ActorError {
     }
 }
 
-type UpdateReply = oneshot::Sender<Result<Update, StreamError>>;
+type AckedStreamError = (StreamError, Option<Arc<AtomicBool>>);
+type UpdateReply = oneshot::Sender<Result<Update, AckedStreamError>>;
 type Inspect = Box<dyn FnOnce(&Document, StreamMetrics) + Send>;
 
 enum Command {
@@ -64,13 +72,13 @@ enum Command {
     Flush(UpdateReply),
     Finish(UpdateReply),
     Reset(UpdateReply),
-    Inspect(Inspect),
 }
 
 /// Cloneable command sender for a single owned [`MdStream`].
 #[derive(Debug, Clone)]
 pub struct StreamHandle {
     commands: mpsc::Sender<Command>,
+    inspects: mpsc::Sender<Inspect>,
 }
 
 impl StreamHandle {
@@ -91,10 +99,10 @@ impl StreamHandle {
 
     /// Push the pending batch and force projection, returning the core flush update.
     ///
-    /// An automatic flush discards its rejected batch and retains the first error until the next
-    /// `flush` or `finish` reports it. That call returns the error before applying its operation.
-    /// A subsequent call can process newer input. A batch rejected during this call is discarded
-    /// and its error is returned directly.
+    /// An automatic flush discards its rejected batch and retains the first error until a
+    /// caller receives it from `flush` or `finish` (or clears it with `reset`). Cancelling a
+    /// `flush` or `finish` future before it observes the error preserves the error for a
+    /// subsequent call.
     pub async fn flush(&self) -> Result<Update, ActorError> {
         self.request(Command::Flush).await
     }
@@ -111,17 +119,22 @@ impl StreamHandle {
     }
 
     /// Run a synchronous closure against the live document and metrics on the actor task.
-    /// The closure sees the currently applied state. Use [`Self::flush`] to force projection.
+    ///
+    /// Inspect requests run on a dedicated channel serviced even while the actor is waiting
+    /// for update channel capacity, so a single consumer can safely `recv() -> inspect() -> render()`
+    /// without deadlocking.
     pub async fn inspect<F, R>(&self, f: F) -> Result<R, ActorError>
     where
         F: FnOnce(&Document, StreamMetrics) -> R + Send + 'static,
         R: Send + 'static,
     {
         let (reply, result) = oneshot::channel();
-        self.send(Command::Inspect(Box::new(move |doc, metrics| {
-            let _ = reply.send(f(doc, metrics));
-        })))
-        .await?;
+        self.inspects
+            .send(Box::new(move |doc, metrics| {
+                let _ = reply.send(f(doc, metrics));
+            }))
+            .await
+            .map_err(|_| ActorError::Closed)?;
         result.await.map_err(|_| ActorError::Closed)
     }
 
@@ -138,20 +151,32 @@ impl StreamHandle {
     ) -> Result<Update, ActorError> {
         let (reply, result) = oneshot::channel();
         self.send(command(reply)).await?;
-        result
-            .await
-            .map_err(|_| ActorError::Closed)?
-            .map_err(ActorError::Stream)
+        match result.await.map_err(|_| ActorError::Closed)? {
+            Ok(update) => Ok(update),
+            Err((error, ack)) => {
+                if let Some(ack) = ack {
+                    ack.store(true, Ordering::Release);
+                }
+                Err(ActorError::Stream(error))
+            }
+        }
     }
 }
 
 /// Spawn an actor with a bounded command queue and a lossless, ordered update receiver.
 ///
 /// Each successful core operation sends its update, including the push of a batch preceding
-/// `flush` or `finish`. A full update queue pauses the actor, so poll the receiver concurrently
-/// with command replies and shutdown. Dropping the receiver lets the actor continue without
-/// publishing updates. Dropping all handles drains queued commands, attempts the final batch,
-/// and returns the stream as-is. Call `finish` explicitly to finalize and collect batch errors.
+/// `flush` or `finish`. A full update queue pauses further command ingestion while continuing to
+/// service [`StreamHandle::inspect`], so callers can safely drain updates and inspect nodes on
+/// the same task. Dropping the update receiver lets the actor continue without publishing
+/// updates. Dropping all handles drains queued commands, attempts the final batch, and returns
+/// the stream as-is. Call `finish` explicitly to finalize and collect batch errors.
+///
+/// # Runtime Requirements
+///
+/// Custom Tokio runtimes built with `tokio::runtime::Builder` must enable the time driver
+/// (`.enable_time()`) because the background actor schedules batch flush deadlines with
+/// `tokio::time::sleep_until`.
 ///
 /// # Panics
 ///
@@ -185,6 +210,7 @@ pub fn spawn_stream(
     options: StreamActorOptions,
 ) -> (StreamHandle, mpsc::Receiver<Update>, JoinHandle<MdStream>) {
     let (commands, command_rx) = mpsc::channel(options.channel_capacity);
+    let (inspects, inspect_rx) = mpsc::channel(options.channel_capacity);
     let (updates, update_rx) = mpsc::channel(options.channel_capacity);
     let actor = StreamActor {
         stream,
@@ -193,66 +219,133 @@ pub fn spawn_stream(
         pending_error: None,
     };
     (
-        StreamHandle { commands },
+        StreamHandle { commands, inspects },
         update_rx,
-        tokio::spawn(actor.run(command_rx)),
+        tokio::spawn(actor.run(command_rx, inspect_rx)),
     )
+}
+
+struct PendingBatchError {
+    error: StreamError,
+    acknowledged: Arc<AtomicBool>,
 }
 
 struct StreamActor {
     stream: MdStream,
     coalescer: ChunkCoalescer,
     updates: mpsc::Sender<Update>,
-    pending_error: Option<StreamError>,
+    pending_error: Option<PendingBatchError>,
 }
 
 impl StreamActor {
-    async fn run(mut self, mut commands: mpsc::Receiver<Command>) -> MdStream {
+    async fn run(
+        mut self,
+        mut commands: mpsc::Receiver<Command>,
+        mut inspects: mpsc::Receiver<Inspect>,
+    ) -> MdStream {
         loop {
             let command = tokio::select! {
                 biased;
                 () = wait_for_deadline(self.coalescer.deadline()) => {
-                    self.flush_automatically().await;
+                    self.flush_automatically(&mut inspects).await;
                     continue;
                 }
                 command = commands.recv() => command,
+                Some(inspect) = recv_inspect(&mut inspects) => {
+                    inspect(self.stream.document(), self.stream.metrics());
+                    continue;
+                }
             };
             match command {
                 Some(Command::Push(chunk)) => {
-                    if self.coalescer.push_chunk(&chunk) {
-                        self.flush_automatically().await;
-                    }
+                    self.handle_push(&chunk, &mut inspects).await;
                 }
-                Some(Command::Flush(reply)) => self.complete(MdStream::flush, reply).await,
-                Some(Command::Finish(reply)) => self.complete(MdStream::finish, reply).await,
+                Some(Command::Flush(reply)) => {
+                    self.complete(MdStream::flush, reply, &mut inspects).await;
+                }
+                Some(Command::Finish(reply)) => {
+                    self.complete(MdStream::finish, reply, &mut inspects).await;
+                }
                 Some(Command::Reset(reply)) => {
                     self.coalescer.discard_pending();
                     self.pending_error = None;
                     let update = self.stream.reset();
-                    let _ = self.updates.send(update.clone()).await;
+                    self.send_update(update.clone(), &mut inspects).await;
                     let _ = reply.send(Ok(update));
-                }
-                Some(Command::Inspect(inspect)) => {
-                    inspect(self.stream.document(), self.stream.metrics());
                 }
                 None => break,
             }
         }
 
-        let _ = self.flush_batch().await;
+        let _ = self.flush_batch(&mut inspects).await;
         self.stream
     }
 
-    async fn flush_batch(&mut self) -> Result<(), StreamError> {
+    async fn handle_push(&mut self, chunk: &str, inspects: &mut mpsc::Receiver<Inspect>) {
+        // Avoid copying a single oversized chunk into the reusable coalescer buffer when empty.
+        if self.coalescer.is_empty() && chunk.len() >= self.coalescer.options().max_bytes {
+            match self.stream.push(chunk) {
+                Ok(update) => self.send_update(update, inspects).await,
+                Err(error) => self.record_batch_error(error),
+            }
+            return;
+        }
+        if self.coalescer.push_chunk(chunk) {
+            self.flush_automatically(inspects).await;
+        }
+    }
+
+    async fn send_update(&self, update: Update, inspects: &mut mpsc::Receiver<Inspect>) {
+        let mut pending_update = Some(update);
+        while let Some(update) = pending_update.take() {
+            tokio::select! {
+                biased;
+                permit = self.updates.reserve() => {
+                    if let Ok(permit) = permit {
+                        permit.send(update);
+                    }
+                }
+                Some(inspect) = recv_inspect(inspects) => {
+                    inspect(self.stream.document(), self.stream.metrics());
+                    pending_update = Some(update);
+                }
+            }
+        }
+    }
+
+    fn clear_acknowledged_error(&mut self) {
+        if self
+            .pending_error
+            .as_ref()
+            .is_some_and(|pending| pending.acknowledged.load(Ordering::Acquire))
+        {
+            self.pending_error = None;
+        }
+    }
+
+    fn record_batch_error(&mut self, error: StreamError) {
+        self.clear_acknowledged_error();
+        if self.pending_error.is_none() {
+            self.pending_error = Some(PendingBatchError {
+                error,
+                acknowledged: Arc::new(AtomicBool::new(false)),
+            });
+        }
+    }
+
+    async fn flush_batch(
+        &mut self,
+        inspects: &mut mpsc::Receiver<Inspect>,
+    ) -> Result<(), StreamError> {
         if let Some(update) = self.coalescer.flush_into(&mut self.stream)? {
-            let _ = self.updates.send(update).await;
+            self.send_update(update, inspects).await;
         }
         Ok(())
     }
 
-    async fn flush_automatically(&mut self) {
-        if let Err(error) = self.flush_batch().await {
-            self.pending_error.get_or_insert(error);
+    async fn flush_automatically(&mut self, inspects: &mut mpsc::Receiver<Inspect>) {
+        if let Err(error) = self.flush_batch(inspects).await {
+            self.record_batch_error(error);
         }
     }
 
@@ -260,20 +353,42 @@ impl StreamActor {
         &mut self,
         apply: fn(&mut MdStream) -> Result<Update, StreamError>,
         reply: UpdateReply,
+        inspects: &mut mpsc::Receiver<Inspect>,
     ) {
-        let result = async {
-            if let Some(error) = self.pending_error.take() {
-                return Err(error);
+        self.clear_acknowledged_error();
+        if let Some(pending) = &self.pending_error {
+            let _ = reply.send(Err((
+                pending.error.clone(),
+                Some(Arc::clone(&pending.acknowledged)),
+            )));
+            return;
+        }
+        if let Err(error) = self.flush_batch(inspects).await {
+            self.record_batch_error(error);
+            if let Some(pending) = &self.pending_error {
+                let _ = reply.send(Err((
+                    pending.error.clone(),
+                    Some(Arc::clone(&pending.acknowledged)),
+                )));
             }
-            self.flush_batch().await?;
-            let update = apply(&mut self.stream)?;
-            let _ = self.updates.send(update.clone()).await;
-            Ok(update)
+            return;
         }
-        .await;
-        if let Err(Err(error)) = reply.send(result) {
-            self.pending_error = Some(error);
+        match apply(&mut self.stream) {
+            Ok(update) => {
+                self.send_update(update.clone(), inspects).await;
+                let _ = reply.send(Ok(update));
+            }
+            Err(error) => {
+                let _ = reply.send(Err((error, None)));
+            }
         }
+    }
+}
+
+async fn recv_inspect(inspects: &mut mpsc::Receiver<Inspect>) -> Option<Inspect> {
+    match inspects.recv().await {
+        Some(inspect) => Some(inspect),
+        None => pending().await,
     }
 }
 

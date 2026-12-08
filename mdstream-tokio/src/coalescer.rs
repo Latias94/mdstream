@@ -69,11 +69,26 @@ impl ChunkCoalescer {
         result
     }
 
-    /// Discard the current batch and retain the allocated buffer for reuse.
+    /// Discard the current batch, releasing oversized buffer capacity beyond reusable limits.
     pub fn discard_pending(&mut self) {
-        self.buf.clear();
+        let max_retained = self.options.max_bytes.saturating_mul(2).max(4096);
+        if self.buf.capacity() > max_retained {
+            self.buf = String::new();
+        } else {
+            self.buf.clear();
+        }
         self.chunk_count = 0;
         self.deadline = None;
+    }
+
+    /// Configured coalescing thresholds.
+    pub const fn options(&self) -> CoalescerOptions {
+        self.options
+    }
+
+    /// Current allocated buffer capacity in bytes.
+    pub fn buffer_capacity(&self) -> usize {
+        self.buf.capacity()
     }
 
     /// The time at which to flush the batch, if a deadline is active.

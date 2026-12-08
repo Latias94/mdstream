@@ -163,3 +163,15 @@ it("rejects invalid options and decimal IDs with structured errors", () => {
   expect(() => stream.getNode("18446744073709551616")).toThrow(expect.objectContaining({ code: "invalid_decimal" }));
   expect(() => stream.getResource("+42")).toThrow(expect.objectContaining({ code: "invalid_decimal" }));
 });
+
+it("buffers split UTF-16 surrogate pairs across JS string pushes", () => {
+  const stream = open();
+  const crab = "🦀";
+  expect(crab.length).toBe(2);
+  stream.push(`hi ${crab[0]}`);
+  stream.push(`${crab[1]}!`);
+  stream.finish();
+  expect(stream.source()).toBe("hi 🦀!");
+  expect(stream.projectionCursor()).toBe(8);
+  expect(stream.getPlainText(stream.roots()[0]!)).toBe("hi 🦀!");
+});

@@ -254,3 +254,99 @@ async fn issue_3_nested_fence_is_closed_and_visible_before_finish() {
     drop(handle);
     task.await.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn recv_then_inspect_does_not_deadlock_when_update_channel_is_full() {
+    let (handle, mut updates, task) = spawn_stream(
+        MdStream::new(),
+        StreamActorOptions {
+            channel_capacity: 1,
+            coalescer: CoalescerOptions {
+                flush_on_newline: true,
+                ..CoalescerOptions::default()
+            },
+        },
+    );
+
+    let producer_handle = handle.clone();
+    let producer = tokio::spawn(async move {
+        for chunk in ["one\n", "two\n", "three\n"] {
+            producer_handle.push(chunk).await.unwrap();
+        }
+        producer_handle.finish().await.unwrap();
+    });
+
+    let mut seen = 0usize;
+    while let Some(update) = updates.recv().await {
+        seen += 1;
+        // Inspecting while the actor may be blocked publishing the next update must not deadlock.
+        let source_len = handle.inspect(|doc, _| doc.source().len()).await.unwrap();
+        assert!(source_len > 0);
+        if update.is_finished {
+            break;
+        }
+    }
+    assert!(seen >= 3);
+    producer.await.unwrap();
+    drop(handle);
+    let stream = task.await.unwrap();
+    assert_eq!(stream.document().source(), "one\ntwo\nthree\n");
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_flush_does_not_swallow_pending_batch_error() {
+    let stream = MdStream::builder()
+        .limits(Limits {
+            max_source_bytes: 4,
+            ..Limits::default()
+        })
+        .build()
+        .unwrap();
+    let (handle, _updates, task) = spawn_stream(stream, StreamActorOptions::default());
+
+    handle.push("1234\n").await.unwrap();
+    tokio::task::yield_now().await;
+    handle.inspect(|_, _| ()).await.unwrap();
+
+    // Start a flush future, enqueue its command, let the actor send its oneshot reply,
+    // then cancel the future before polling the oneshot result.
+    {
+        let flush_fut = handle.flush();
+        tokio::pin!(flush_fut);
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        assert!(std::future::Future::poll(flush_fut.as_mut(), &mut cx).is_pending());
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        handle.inspect(|_, _| ()).await.unwrap();
+    }
+
+    assert!(matches!(
+        handle.finish().await,
+        Err(ActorError::Stream(StreamError::LimitExceeded {
+            kind: LimitKind::SourceBytes,
+            limit: 4,
+            actual: 5,
+        }))
+    ));
+    drop(handle);
+    task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn oversized_chunk_on_empty_coalescer_does_not_pin_peak_capacity() {
+    let mut coalescer = ChunkCoalescer::new(CoalescerOptions {
+        max_bytes: 32,
+        ..CoalescerOptions::default()
+    });
+    let mut stream = MdStream::new();
+    let big = "a".repeat(20_000);
+    assert!(coalescer.push_chunk(&big));
+    coalescer.flush_into(&mut stream).unwrap();
+    assert!(
+        coalescer.buffer_capacity() <= 4096,
+        "oversized buffer capacity {} should be released after discard",
+        coalescer.buffer_capacity()
+    );
+}

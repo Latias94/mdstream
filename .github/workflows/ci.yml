@@ -33,6 +33,7 @@ jobs:
       - run: cargo test --workspace --all-features --doc
       - run: cargo run -p mdstream --example minimal
       - run: cargo run -p mdstream-tokio --example agent_tui -- --smoke
+      - run: cargo check --manifest-path fuzz/Cargo.toml --bins
       - name: Check the default dependency tree
         run: |
           tree=$(cargo tree --locked -p mdstream -e normal)
@@ -48,7 +49,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.85.0
       - uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
-      - run: cargo nextest run -p mdstream -p mdstream-conformance --all-features
+      - run: cargo nextest run -p mdstream -p mdstream-conformance -p mdstream-tokio --all-features
+      - run: cargo check -p mdstream-tokio --examples
 
   web-wasm:
     runs-on: ubuntu-latest
@@ -71,4 +73,5 @@ jobs:
       - run: pnpm --filter @mdstream/core test
       - run: pnpm --filter @mdstream/example-web typecheck
       - run: pnpm --filter @mdstream/example-web test
-      - run: pnpm --filter @mdstream/example-web build --base=/subpath/
+      - run: pnpm --filter @mdstream/example-web exec playwright install chromium --with-deps
+      - run: pnpm --filter @mdstream/example-web test:e2e

@@ -15,7 +15,9 @@
   "files": [
     "dist",
     "wasm",
-    "README.md"
+    "README.md",
+    "LICENSE-MIT",
+    "LICENSE-APACHE"
   ],
   "engines": {
     "node": ">=20"

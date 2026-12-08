@@ -23,14 +23,26 @@ export function initMdstream(wasmSource?: WasmSource): Promise<MdStreamRuntime> 
   return runtime;
 }
 
+function asNodeFileUrl(source: unknown): URL | undefined {
+  if (source instanceof URL && source.protocol === "file:") {
+    return source;
+  }
+  if (typeof source === "string" && source.startsWith("file:")) {
+    return new URL(source);
+  }
+  return undefined;
+}
+
 async function loadRuntime(wasmSource?: WasmSource): Promise<MdStreamRuntime> {
   const wasmUrl = new URL("../wasm/mdstream_wasm_bg.wasm", import.meta.url);
   let moduleSource = wasmSource === undefined ? wasmUrl : await wasmSource;
-  if (typeof process !== "undefined" && process.versions?.node &&
-      moduleSource instanceof URL && moduleSource.protocol === "file:") {
+  const nodeFileUrl = typeof process !== "undefined" && process.versions?.node
+    ? asNodeFileUrl(moduleSource)
+    : undefined;
+  if (nodeFileUrl !== undefined) {
     const nodeFs = "node:fs/promises";
     const { readFile } = await import(/* @vite-ignore */ nodeFs) as typeof import("node:fs/promises");
-    moduleSource = await readFile(moduleSource);
+    moduleSource = await readFile(nodeFileUrl);
   }
   await initialize({ module_or_path: moduleSource });
   return {
