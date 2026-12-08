@@ -1,6 +1,7 @@
 //! `mdstream` is a local-first, container-aware streaming Markdown engine with stable node identity
 //! and exact CommonMark/GFM convergence.
 
+mod container;
 mod custom;
 mod doc;
 mod error;
