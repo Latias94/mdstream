@@ -1,6 +1,6 @@
 # mdstream-tokio
 
-Thin asynchronous Tokio coalescing and actor driver for [`mdstream`](../mdstream).
+Thin asynchronous Tokio coalescing, actor, and derived-renderer driver for [`mdstream`](https://crates.io/crates/mdstream).
 
 ## What it provides
 

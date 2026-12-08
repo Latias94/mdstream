@@ -1,13 +1,16 @@
 [package]
 name = "mdstream-tokio"
 version.workspace = true
-description = "Thin async Tokio chunk coalescer and streaming helpers for mdstream."
-readme = "../README.md"
+description = "Thin async Tokio coalescer, streaming actor, and off-thread derived renderer for mdstream."
+readme = "README.md"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/mdstream-tokio"
+keywords = ["markdown", "streaming", "tokio", "async", "llm"]
+categories = ["asynchronous", "text-processing"]
 
 [dependencies]
 mdstream = { version = "0.4.0", path = "../mdstream" }

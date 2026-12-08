@@ -93,18 +93,27 @@ jobs:
             esac
           }
 
+          index_has_mdstream() {
+            local body
+            body=$(curl --silent --show-error --fail \
+              --connect-timeout 5 --max-time 10 --retry 2 --retry-max-time 15 \
+              --user-agent "mdstream-release ($GITHUB_SERVER_URL/$GITHUB_REPOSITORY)" \
+              "https://index.crates.io/md/st/mdstream") || return 1
+            [[ "$body" == *"\"vers\":\"$VERSION\""* ]]
+          }
+
           publish_if_missing mdstream
-          for attempt in {1..12}; do
-            if [[ "$(version_status mdstream)" == 200 ]]; then
+          for attempt in {1..18}; do
+            if [[ "$(version_status mdstream)" == 200 ]] && index_has_mdstream; then
               publish_if_missing mdstream-tokio
               exit 0
             fi
-            echo "Waiting for mdstream $VERSION on crates.io ($attempt/12)."
-            if [[ "$attempt" != 12 ]]; then
+            echo "Waiting for mdstream $VERSION on crates.io index ($attempt/18)."
+            if [[ "$attempt" != 18 ]]; then
               sleep 10
             fi
           done
-          echo "mdstream $VERSION did not become visible on crates.io." >&2
+          echo "mdstream $VERSION did not become visible on crates.io index." >&2
           exit 1
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2

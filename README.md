@@ -1,7 +1,7 @@
 # mdstream
 
-`mdstream` is a local-first, container-aware streaming Markdown engine with stable node identity
-and exact CommonMark 0.31.2 + GFM convergence.
+`mdstream` is a pure-Rust, local-first, container-aware streaming Markdown engine with stable node
+identity and exact CommonMark 0.31.2 + GFM convergence.
 
 A single `MdStream` owns one `Document` directly. Feed UTF-8 chunks through `push()`, use the
 compact owned `Update` to refresh affected views or flush newly settled blocks to scrollback, and
@@ -32,12 +32,10 @@ read typed nodes from `document()`.
 ### Where it fits best
 
 - **Great fit:** Rust AI CLIs/TUIs (scrollback + live tail), native desktop AI clients (GPUI, egui,
-  iced, Dioxus, Tauri), streaming backends, and cross-platform Web/Rust apps needing identical
-  Markdown semantics.
-- **Not the right tool:** one-shot static site/blog builds (use `pulldown-cmark` directly) or web
-  pages with a `< 30 KB` gzip JS budget where a tiny pure-JS parser is preferable to WASM.
+  iced, Dioxus, Tauri Rust backends), and streaming agent gateways.
+- **Not the right tool:** one-shot static site/blog builds (use `pulldown-cmark` directly).
 
-## Rust Quickstart
+## Quickstart (`mdstream`)
 
 ```sh
 cargo add mdstream@0.4
@@ -121,7 +119,7 @@ Runnable Rust examples:
 - `cargo run -p mdstream --example minimal` ([minimal.rs](mdstream/examples/minimal.rs))
 - `cargo run -p mdstream --example streaming_extension` ([streaming_extension.rs](mdstream/examples/streaming_extension.rs))
 
-## Tokio (`mdstream-tokio`)
+## Async Tokio (`mdstream-tokio`)
 
 ```sh
 cargo add mdstream-tokio@0.4
@@ -162,43 +160,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 Run the end-to-end Tokio actor + `DerivedRunner` example:
 `cargo run -p mdstream-tokio --example agent_tui -- --smoke` ([agent_tui.rs](mdstream-tokio/examples/agent_tui.rs))
 
-## TypeScript and WebAssembly (`@mdstream/core`)
-
-```sh
-npm install @mdstream/core
-```
-
-```ts
-import { createStream } from "@mdstream/core";
-
-const stream = await createStream({ tailRepair: true });
-try {
-  stream.push("# *Menu*\n\nFish &amp; chips\n");
-  stream.finish();
-  for (const id of stream.roots()) {
-    console.log(stream.getPlainText(id));
-  }
-} finally {
-  stream.dispose();
-}
-```
-
-Each JS `MdStream` owns one Rust document directly in WebAssembly (no wire JSON replay). Node and
-resource IDs cross the boundary as lossless decimal strings, `node.displayText` provides decoded
-text and container-stripped code, and Vite non-root `base` paths (e.g. `--base=/subpath/`) are
-supported out of the box. See [bindings/typescript/README.md](bindings/typescript/README.md) and
-the live [Vite showcase](examples/web/).
-
 ## Workspace and Verification
 
 | Package | Purpose |
 | --- | --- |
 | `mdstream` | Synchronous streaming engine, typed `Document`, tail repair, and `NodeRenderer` / `DerivedCache`. |
 | `mdstream-tokio` | Single-buffer `ChunkCoalescer`, bounded `spawn_stream` actor, and `DerivedRunner`. |
-| `mdstream-wasm` | Single-instance WebAssembly binding powering `@mdstream/core`. |
 | `mdstream-conformance` | Private CommonMark 0.31.2 corpus (652 specs), live invariants, and complexity gates. |
 
-Core `mdstream` and `mdstream-tokio` target **Rust 1.85+**. Verify locally with:
+Both `mdstream` and `mdstream-tokio` target **Rust 1.85+**. Verify locally with:
 
 ```sh
 cargo nextest run --workspace --all-features
@@ -216,10 +186,10 @@ document via `document()`, and consume `Update` (`changed_nodes`, `newly_stabili
 `text_appends`). Configure custom blocks, limits, and opt-in `TailRepairOptions` on
 `MdStream::builder()`.
 
-`v0.4.0` converges the repository onto Rust, Tokio, and single-instance WebAssembly (`@mdstream/core`).
-The legacy wire protocol, reducer/processor crates, in-tree Merman adapter, C FFI, Dart, and
-Flutter bindings were removed from `main` and remain preserved in git tags `v0.1.0` through `v0.3.0`.
-Rust and Web releases are decoupled (`vX.Y.Z` for crates.io and `web-vX.Y.Z` for npm, both via
-OIDC Trusted Publishing).
+`v0.4.0` converges the repository strictly onto pure Rust (`mdstream` and `mdstream-tokio`).
+The legacy wire protocol, reducer/processor crates, in-tree Merman adapter, WebAssembly/TypeScript
+package, C FFI, Dart, and Flutter bindings were removed from `main` and remain preserved in git
+tags `v0.1.0` through `v0.3.0`. Releases publish via crates.io OIDC Trusted Publishing on `vX.Y.Z`
+tags.
 
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).

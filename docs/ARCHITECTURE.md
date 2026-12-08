@@ -4,9 +4,8 @@
 
 | Crate | Role |
 | --- | --- |
-| `mdstream` | Synchronous engine, typed document, and update summaries. |
-| `mdstream-tokio` | Bounded async chunk coalescing and an actor that owns one stream. |
-| `mdstream-wasm` | WebAssembly binding used by `@mdstream/core`. Each stream owns one Rust document. |
+| `mdstream` | Synchronous engine, typed document, tail repair, and `NodeRenderer` / `DerivedCache`. |
+| `mdstream-tokio` | Bounded async chunk coalescing, single-owner stream actor, and `DerivedRunner`. |
 | `mdstream-conformance` | Private test crate with the CommonMark 0.31.2 corpus, document invariants, and work budgets. |
 
 `MdStream` owns a `Document` and the state needed to extend its projection. The

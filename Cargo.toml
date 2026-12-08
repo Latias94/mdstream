@@ -2,7 +2,6 @@
 members = [
     "mdstream",
     "mdstream-tokio",
-    "mdstream-wasm",
     "mdstream-conformance",
 ]
 exclude = ["fuzz"]
@@ -15,11 +14,3 @@ rust-version = "1.85"
 authors = ["Mingzhen Zhuang <superfrankie621@gmail.com>"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Latias94/mdstream"
-
-[profile.wasm-size]
-inherits = "release"
-opt-level = "z"
-lto = true
-codegen-units = 1
-panic = "abort"
-strip = true

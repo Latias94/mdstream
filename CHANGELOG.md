@@ -5,8 +5,9 @@ Version numbers follow SemVer, but the public API is expected to change rapidly 
 
 ## [0.4.0] - 2026-12-08
 
-Fearless architectural rewrite focusing on local-first simplicity, exact CommonMark/GFM convergence,
-live nested container fences, and zero-dependency streaming extensibility.
+Fearless architectural rewrite converging `mdstream` into a lean, pure-Rust streaming Markdown
+engine with exact CommonMark/GFM convergence, live nested container fences, and zero-dependency
+streaming extensibility.
 
 ### Breaking Changes
 
@@ -14,13 +15,12 @@ live nested container fences, and zero-dependency streaming extensibility.
   returning compact owned `Update` summaries (`push`, `flush`, `finish`, `reset`).
 - Unified resource guardrails into a single transactional `Limits` struct with atomic rollback and
   bounded pre-rejection allocation.
-- Replaced the legacy multi-crate wire protocol (`mdstream-protocol`), dual Engine/Reducer sessions
-  (`mdstream-bindings-core`), heavyweight processor scheduler (`mdstream-processors`), in-tree
-  Merman adapter (`mdstream-merman`), C FFI (`mdstream-ffi`), and Dart/Flutter bindings with a
-  focused 4-crate workspace (`mdstream`, `mdstream-tokio`, `mdstream-wasm`, private
-  `mdstream-conformance`). Released legacy sources remain available under tags `v0.1.0`–`v0.3.0`.
-- Rebuilt `@mdstream/core` around a single in-WASM `MdStream` instance with lossless decimal string
-  IDs, first-class `displayText`, and `mergeUpdates`.
+- Converged the workspace strictly onto pure Rust (`mdstream`, `mdstream-tokio`, private
+  `mdstream-conformance`, plus `fuzz`). Removed the legacy wire protocol (`mdstream-protocol`),
+  dual Engine/Reducer sessions (`mdstream-bindings-core`), heavyweight processor scheduler
+  (`mdstream-processors`), in-tree Merman adapter (`mdstream-merman`), WebAssembly/TypeScript
+  binding (`mdstream-wasm` / `@mdstream/core`), C FFI (`mdstream-ffi`), and Dart/Flutter bindings
+  from `main`. Released legacy sources remain available under tags `v0.1.0`–`v0.3.0`.
 
 ### Added
 
@@ -28,8 +28,8 @@ live nested container fences, and zero-dependency streaming extensibility.
   `completed_lines()` and `appended_from`), `TriggerPolicy` (`OnClose` / `OnLineOrClose` / `Live`),
   `RenderOutcome` (`Ready` / `Pending` last-good fallback / `Failed`), `RenderJob`, `DispatchPlan`,
   and `DerivedCache` in `mdstream`, plus bounded `spawn_blocking` `DerivedRunner` in `mdstream-tokio`.
-- **Scrollback & live tail ergonomics**: `Update::newly_stabilized_roots` (`newlyStabilizedRoots`
-  in TypeScript) plus zero-allocation `Document::stable_blocks()` and `Document::provisional_blocks()`.
+- **Scrollback & live tail ergonomics**: `Update::newly_stabilized_roots` plus zero-allocation
+  `Document::stable_blocks()` and `Document::provisional_blocks()`.
 - **Opt-in non-destructive `TailRepairOptions`**: closes dangling inline formatting and exposes
   incomplete links/images as inert `pending: true` nodes via UTF-8-safe piecewise `SourceMapSegment`s
   without mutating `Document::source()` or affecting `finish()`.
@@ -37,9 +37,8 @@ live nested container fences, and zero-dependency streaming extensibility.
   config version, and request generation for staleness checks and cooperative cancellation.
 - **652-spec conformance & complexity suite**: embedded full CommonMark 0.31.2 corpus (14,166
   single-cut schedules), live prefix equivalence assertions, and O(N) fast-path / complexity gates.
-- **Decoupled OIDC Trusted Publishing**: independent `release-rust.yml` (`v*` via
-  `rust-lang/crates-io-auth-action@v1`) and `release-web.yml` (`web-v*` via npm OIDC with
-  provenance), with `--remap-path-prefix` ensuring zero leaked host paths in published WASM.
+- **crates.io OIDC Trusted Publishing**: streamlined `release-rust.yml` using
+  `rust-lang/crates-io-auth-action@v1` with exact version visibility polling.
 
 ### Fixed
 
@@ -52,16 +51,13 @@ live nested container fences, and zero-dependency streaming extensibility.
 - Fixed `mdstream-tokio` chunk coalescing to genuinely concatenate chunks into one reusable buffer
   (single `MdStream::push` per batch), eliminated bounded-channel `recv -> inspect` deadlocks, and
   prevented cancelled `flush()`/`finish()` futures from swallowing pending batch errors.
-- Fixed `@mdstream/core` browser WASM loading under non-root Vite `base` paths (`--base=/subpath/`),
-  split UTF-16 surrogate pairs across JS `push()` calls, and strict `ES2022,DOM` TypeScript consumer
-  declaration compatibility.
 
 ### Changed
 
 - Consolidated CommonMark container and fence scanning into shared `mdstream/src/container.rs` and
   split semantic compilation into `mdstream/src/semantics/{mod,index,lower,reconcile}.rs`.
 - Trimmed default `mdstream` dependencies to `pulldown-cmark` and `unicase` only (`serde` optional;
-  no `serde_json` or `sha2`), cutting WASM size from ~432 KB gzip to ~213 KiB gzip.
+  no `serde_json` or `sha2`), keeping Rust 1.85+ MSRV across both `mdstream` and `mdstream-tokio`.
 
 ## [0.2.1] - 2026-12-08
 
