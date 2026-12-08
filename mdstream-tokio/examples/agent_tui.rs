@@ -99,8 +99,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             }
             derived.apply_update(&doc, &update);
             while let Some(node_id) = derived.next_completed(&doc).await {
-                if let Some(entry) = derived.cache().get(node_id)
-                    && let Some(diagram) = entry.value()
+                if let Some(diagram) = derived.cache().get(node_id).and_then(|entry| entry.value())
                 {
                     rendered_diagram = Some(diagram.clone());
                     if !smoke {
