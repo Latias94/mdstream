@@ -1,7 +1,10 @@
-use std::{error::Error, time::Duration};
+use std::{error::Error, sync::Arc, time::Duration};
 
-use mdstream::{MdStream, TailRepairOptions};
-use mdstream_tokio::{CoalescerOptions, StreamActorOptions, StreamHandle, spawn_stream};
+use mdstream::{MdStream, Node, NodeInput, NodeRenderer, RenderOutcome, TailRepairOptions};
+use mdstream_tokio::{
+    CoalescerOptions, DerivedRunner, DerivedRunnerOptions, StreamActorOptions, StreamHandle,
+    spawn_stream,
+};
 
 const INTRO: &[&str] = &[
     "# ",
@@ -31,7 +34,35 @@ const DIAGRAM: &[&str] = &[
     "```\n",
 ];
 
-const RENDERER_CONFIG: u64 = 1;
+struct AsciiMermaidRenderer;
+
+impl NodeRenderer for AsciiMermaidRenderer {
+    type Output = String;
+    type Error = String;
+
+    fn matches(&self, node: &Node) -> bool {
+        node.is_mermaid()
+    }
+
+    fn render(&self, input: &NodeInput<'_>) -> RenderOutcome<Self::Output, Self::Error> {
+        let edges: Vec<String> = input
+            .completed_lines()
+            .lines()
+            .filter_map(|line| {
+                let (lhs, rhs) = line.split_once("-->")?;
+                Some(format!("[{}] -> [{}]", lhs.trim(), rhs.trim()))
+            })
+            .collect();
+        if edges.is_empty() {
+            return if input.is_final_input() {
+                RenderOutcome::Failed("no diagram edges found".to_owned())
+            } else {
+                RenderOutcome::Pending
+            };
+        }
+        RenderOutcome::Ready(edges.join(" | "))
+    }
+}
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -48,18 +79,40 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let (handle, mut updates, task) = spawn_stream(stream, options);
+    let ui_handle = handle.clone();
     let renderer = tokio::spawn(async move {
-        let mut update_count = 0;
+        let mut derived = DerivedRunner::new(
+            Arc::new(AsciiMermaidRenderer),
+            DerivedRunnerOptions { max_in_flight: 1 },
+        );
+        let mut update_count = 0usize;
+        let mut rendered_diagram = None::<String>;
+
         while let Some(update) = updates.recv().await {
             update_count += 1;
-            if !smoke && !update.changed_nodes.is_empty() {
-                println!("Updated {} Markdown nodes", update.changed_nodes.len());
-            }
+            let doc = ui_handle
+                .inspect(|doc, _| doc.clone())
+                .await
+                .expect("actor alive while updates open");
             if !smoke && !update.newly_stabilized_roots.is_empty() {
                 println!("Ready for scrollback: {:?}", update.newly_stabilized_roots);
             }
+            derived.apply_update(&doc, &update);
+            while let Some(node_id) = derived.next_completed(&doc).await {
+                if let Some(entry) = derived.cache().get(node_id)
+                    && let Some(diagram) = entry.value()
+                {
+                    rendered_diagram = Some(diagram.clone());
+                    if !smoke {
+                        println!("Mermaid ASCII ({node_id}): {diagram}");
+                    }
+                }
+            }
+            if update.is_finished {
+                break;
+            }
         }
-        update_count
+        (update_count, rendered_diagram)
     });
 
     feed(&handle, INTRO, smoke).await?;
@@ -80,38 +133,28 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 
     feed(&handle, DIAGRAM, smoke).await?;
-    let key = handle
-        .inspect(|doc, _| {
-            let diagram = doc.nodes().find(|node| node.is_mermaid()).unwrap();
-            assert!(diagram.is_closed());
-            doc.freshness_key(diagram.id(), RENDERER_CONFIG, 1).unwrap()
-        })
-        .await?;
-    // A renderer checks its request key against the live document before applying the result.
-    let current = handle
-        .inspect(move |doc, _| key.is_current(doc, RENDERER_CONFIG))
-        .await?;
-    assert!(current);
-
     let update = handle.finish().await?;
     assert!(update.is_finished && update.pending_range.is_empty());
     drop(handle);
+
     let stream = task.await?;
-    let update_count = renderer.await?;
+    let (update_count, rendered_diagram) = renderer.await?;
 
     let doc = stream.document();
     assert!(doc.is_finished());
     assert_eq!(doc.source(), [INTRO, DIAGRAM].concat().concat());
-    assert!(doc.nodes().any(|node| node.is_mermaid()));
+    assert_eq!(rendered_diagram.as_deref(), Some("[Parse] -> [Render]"));
     let stable_blocks = doc.stable_blocks().count();
     assert_eq!(stable_blocks, doc.roots().len());
     let raw_chunk_count = (INTRO.len() + DIAGRAM.len()) as u64;
     let push_calls = stream.metrics().push_calls;
     assert!(push_calls < raw_chunk_count);
+
     let status = if smoke { "SMOKE_OK" } else { "Finished" };
     println!(
         "{status} {raw_chunk_count} chunks, {push_calls} pushes, {update_count} updates, \
-         live nested code {live_code:?}, Mermaid key current, {stable_blocks} stable blocks"
+         live nested code {live_code:?}, Mermaid ASCII {:?}, {stable_blocks} stable blocks",
+        rendered_diagram.as_deref().unwrap_or("")
     );
     Ok(())
 }

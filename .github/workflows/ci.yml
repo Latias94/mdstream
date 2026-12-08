@@ -31,7 +31,9 @@ jobs:
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo nextest run --workspace --all-features
       - run: cargo test --workspace --all-features --doc
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --all-features
       - run: cargo run -p mdstream --example minimal
+      - run: cargo run -p mdstream --example streaming_extension
       - run: cargo run -p mdstream-tokio --example agent_tui -- --smoke
       - run: cargo check --manifest-path fuzz/Cargo.toml --bins
       - name: Check the default dependency tree
