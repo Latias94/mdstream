@@ -12,7 +12,10 @@ Version numbers follow SemVer, but the public API is expected to change rapidly 
   tree. Nested fences honor container indentation and close as soon as their
   closing line arrives, even inside a provisional list.
 - Added opt-in tail repair with UTF-8-safe source maps and no mutation of
-  canonical input. Added `FreshnessKey` for host-owned asynchronous renderers.
+  canonical input. Added `FreshnessKey` and a zero-dependency streaming
+  extension layer (`NodeRenderer`, `NodeInput`, `TriggerPolicy`,
+  `RenderOutcome`, `DerivedCache`, plus `mdstream_tokio::DerivedRunner`) for
+  Mermaid ASCII/SVG, syntax highlighting, math, and custom block renderers.
 - Added `Update::newly_stabilized_roots` (`newlyStabilizedRoots` in TypeScript)
   and `Document::stable_blocks()` and `provisional_blocks()` for scrollback
   and live tail rendering.

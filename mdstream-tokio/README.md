@@ -6,6 +6,7 @@ Thin asynchronous Tokio coalescing and actor driver for [`mdstream`](../mdstream
 
 - **`ChunkCoalescer` & `CoalescerOptions`**: joins rapid LLM token fragments into a single reusable `String` buffer and calls `MdStream::push(&buf)` **once per flushed batch**, triggering on `max_bytes`, `max_chunks`, `flush_on_newline`, or `max_delay`.
 - **`spawn_stream` & `StreamHandle`**: owns an `MdStream` inside a Tokio task with bounded command backpressure, lossless ordered `mpsc::Receiver<Update>` delivery, non-blocking `inspect()` even under update backpressure, and cancellation-safe batch error reporting.
+- **`DerivedRunner` & `DerivedRunnerOptions`**: drives any `mdstream::NodeRenderer` off-thread via bounded `tokio::task::spawn_blocking` concurrency, coalescing bursts per node to the latest job and surfacing superseded `FreshnessKey`s for cooperative cancellation.
 
 ## Quickstart
 

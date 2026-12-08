@@ -16,8 +16,11 @@ nodes from the document.
 - **Optional tail repair.** Live projections can complete incomplete markup
   for display while preserving canonical input. Piecewise source maps keep
   repaired ranges anchored to valid UTF-8 boundaries.
-- **Freshness for async rendering.** Capture a `FreshnessKey` before starting
-  syntax highlighting, Mermaid, or KaTeX and check it before using the result.
+- **Unified streaming extensions.** Implement the zero-dependency `NodeRenderer`
+  trait for Mermaid ASCII/SVG/DrawList, syntax highlighting, math, or custom
+  blocks, and drive it synchronously or off-thread via `DerivedCache` (or
+  `mdstream_tokio::DerivedRunner`) with `FreshnessKey` staleness protection and
+  flicker-free `Pending` last-good fallback.
 - **Small default dependency graph.** The direct Rust dependencies are
   `pulldown-cmark` and `unicase`. `serde` is optional. The default normal
   dependency tree excludes `serde_json` and `sha2`.

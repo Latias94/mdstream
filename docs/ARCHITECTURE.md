@@ -74,6 +74,18 @@ zero-width insertion anchor. Mapping a repaired offset or range snaps the
 result to UTF-8 boundaries in the raw slice. Document ranges and source remain
 canonical through repair, and finalization runs with repair disabled.
 
+### `derive`
+
+`derive.rs` provides a zero-dependency extension contract (`NodeRenderer`,
+`NodeInput`, `TriggerPolicy`, `RenderOutcome`, `RenderJob`, `DispatchPlan`, and
+`DerivedCache`) for streaming derived renderers such as Mermaid ASCII/SVG,
+syntax highlighting, math, or custom blocks. `TriggerPolicy::OnLineOrClose` and
+`NodeInput::completed_lines()` avoid parsing half-streamed lines, while
+`RenderOutcome::Pending` retains the last valid artifact without flicker until
+closure or completion. `DerivedCache` supports both synchronous evaluation
+(`sync_update`) and off-thread planning/commit (`plan_update` + `commit`),
+emitting superseded `FreshnessKey`s for cooperative cancellation.
+
 ### `semantics/`
 
 - `mod.rs` coordinates compilation, selects roots for late corrections, and

@@ -3,6 +3,7 @@
 
 mod container;
 mod custom;
+mod derive;
 mod doc;
 mod error;
 mod frontier;
@@ -12,6 +13,10 @@ mod semantics;
 mod stream;
 
 pub use crate::custom::{CustomBlockKind, CustomBlockSpec};
+pub use crate::derive::{
+    ArtifactEntry, ArtifactStatus, DerivedCache, DispatchPlan, NodeInput, NodeRenderer, RenderJob,
+    RenderOutcome, TriggerPolicy,
+};
 pub use crate::doc::{
     BlockQuoteKind, CodeBlockSyntax, CodeFenceMarker, Document, FreshnessKey, LinkStyle, Node,
     NodeId, NodeKind, NodeVersion, Resource, ResourceId, ResourceKind, SemanticText, Stability,
