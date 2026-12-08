@@ -1,7 +1,7 @@
 {
   "name": "@mdstream/core",
   "version": "0.4.0",
-  "description": "Framework-neutral streaming content state engine backed by Rust and WebAssembly.",
+  "description": "Single-document streaming Markdown for JavaScript, powered by Rust and WebAssembly.",
   "type": "module",
   "sideEffects": false,
   "main": "./dist/index.js",
@@ -18,13 +18,13 @@
     "README.md"
   ],
   "engines": {
-    "node": ">=24 <25"
+    "node": ">=20"
   },
   "scripts": {
-    "pretest": "pnpm --dir ../.. wasm:build:node",
+    "wasm:build": "node scripts/build-wasm.mjs",
+    "build": "pnpm wasm:build && tsc -p tsconfig.build.json && node scripts/smoke-package.mjs",
     "test": "vitest run",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "build": "pnpm --dir ../.. wasm:build:web && node scripts/sync-wasm.mjs && tsc -p tsconfig.build.json && node scripts/smoke-package.mjs",
     "prepack": "pnpm build"
   },
   "devDependencies": {

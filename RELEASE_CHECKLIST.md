@@ -1,116 +1,71 @@
 # Release Checklist
 
-This checklist covers the complete mdstream 0.4 release graph. Release from a
-clean tag only; do not publish individual packages from an unverified working
-tree.
+Rust crates and the npm package use independent tags. Each tag must match the
+package version in the commit it points to.
 
-## Version and contract
+## Before tagging
 
-- [ ] Move `CHANGELOG.md` entries from `Unreleased` into a dated `X.Y.Z`
-  section.
-- [ ] Set the same `X.Y.Z` version in every publishable Rust, npm, Dart, and
-  Flutter manifest.
-- [ ] Run the static release contract:
+- [ ] Update the matching entry in `CHANGELOG.md` and check version fields in
+  the relevant manifests and lockfiles.
+- [ ] Confirm the relevant CI jobs passed on the release commit. Run the
+  following Rust checks when preparing a crate release.
 
   ```sh
-  python3 scripts/verify-packages.py --phase static
-  python3 -m unittest scripts/test_verify_packages.py
+  cargo fmt --all -- --check
+  cargo clippy --workspace --all-targets --all-features -- -D warnings
+  cargo nextest run --workspace --all-features
+  cargo test --workspace --all-features --doc
+  cargo +1.85.0 nextest run -p mdstream -p mdstream-conformance --all-features
+  cargo run -p mdstream --example minimal
+  cargo run -p mdstream-tokio --example agent_tui -- --smoke
+  cargo check --manifest-path fuzz/Cargo.toml --bins
+  cargo package -p mdstream --locked
   ```
 
-- [ ] Confirm the tag is exactly `vX.Y.Z` and matches the contract version.
-- [ ] Confirm protocol metadata still declares final `mdstream.content/0.4`
-  and canonical conformance fixture IDs remain `mdstream.protocol/0.4`, rather
-  than draft or candidate status.
-
-## Rust publish graph
-
-Canonical crates.io order:
-
-`mdstream-protocol` -> `mdstream-processors` -> `mdstream` -> `mdstream-bindings-core` -> `mdstream-tokio` -> `mdstream-ffi` -> `mdstream-wasm` -> `mdstream-merman`
-
-- [ ] Print the executable order and compare it with the line above:
+- [ ] For Web, use Node 22 and the workspace's pnpm version. Install the
+  `wasm32-unknown-unknown` Rust target, `wasm-pack`, and `wasm-opt` (Binaryen).
 
   ```sh
-  python3 scripts/verify-packages.py --print-rust-order
+  pnpm install --frozen-lockfile
+  pnpm --filter @mdstream/core build
+  pnpm --filter @mdstream/core typecheck
+  pnpm --filter @mdstream/core test
+  pnpm --filter @mdstream/example-web typecheck
+  pnpm --filter @mdstream/example-web test
+  pnpm --filter @mdstream/example-web build --base=/subpath/
   ```
 
-- [ ] Run local prepublish inventory validation. This checks packaged file
-  lists, explicit internal dependency versions, and path-only dependency
-  rules without pretending unpublished dependencies already exist on
-  crates.io:
+- [ ] Run `git diff --check` and confirm the release commit contains the
+  intended sources and lockfiles.
 
-  ```sh
-  python3 scripts/verify-packages.py --phase local --ecosystem rust
-  ```
+## Rust (`vX.Y.Z`)
 
-- [ ] During publishing, run the registry-dependent verification for one crate
-  immediately before its upload, then wait until that exact version is visible
-  before advancing:
+- [ ] Match the tag version to both `mdstream` and `mdstream-tokio`.
+- [ ] In crates.io, configure a GitHub Actions Trusted Publisher for each
+  crate. Set the repository, workflow `release-rust.yml`, and environment
+  `crates-io`. The publish job requests an OIDC token through
+  `rust-lang/crates-io-auth-action@v1`.
+- [ ] Run **Release Rust** manually with `dry_run` enabled to verify the ref
+  without publishing.
+- [ ] Push `vX.Y.Z` to run the release workflow. It publishes `mdstream`, waits
+  for that exact version to become visible, then publishes `mdstream-tokio`.
+  Published versions are detected by the exact crate/version endpoint so a
+  partial release can be rerun from the same tag.
+- [ ] Confirm both crate versions and the GitHub Release are visible. A
+  prerelease tag such as `vX.Y.Z-rc.1` creates a prerelease and leaves the
+  latest stable release selected.
 
-  ```sh
-  python3 scripts/verify-packages.py --phase registry --package mdstream-protocol
-  ```
+## Web (`web-vX.Y.Z`)
 
-- [ ] Keep `mdstream-conformance` private. Publishable crates may use it only as
-  a path-only dev dependency that Cargo removes from their published manifest.
-- [ ] Verify `mdstream-merman` with Rust 1.95 while all core crates remain on
-  their documented lower toolchain lanes.
-
-## Verification gates
-
-- [ ] Rust formatting, lint, tests, docs, examples, benchmarks, fuzz compile,
-  deterministic budgets, and package inventories pass.
-- [ ] Core MSRV passes on Rust 1.85; Tokio/workspace passes on Rust 1.88;
-  standalone Merman passes on Rust 1.95.
-- [ ] `wasm-pack 0.15.0` target/runtime tests pass with Rust 1.85 and
-  `wasm32-unknown-unknown`.
-- [ ] Node 24 and pnpm 11.9.0 pass frozen install, TypeScript typecheck/tests,
-  build, package smoke, and absolute WASM/npm budgets.
-- [ ] Dart 3.8.1 passes analyze/tests, host-supplied C FFI smoke, package
-  inventory, and the standalone archive ceiling.
-- [ ] Flutter 3.32.1 passes analyze/tests and the Android, iOS, macOS, Linux,
-  and Windows bundled-library load matrix.
-- [ ] Android ELF LOAD segments and the downstream APK ZIP entries are 16 KiB
-  aligned, and the APK loads on the Android 15 16 KiB system image.
-- [ ] Linux native libraries require no glibc newer than 2.17 and load on the
-  pinned legacy-runtime smoke image.
-- [ ] The assembled `mdstream_flutter` archive contains every declared native
-  slice and passes absolute native-library and per-platform package ceilings.
-- [ ] Android 16 KiB, Windows x64, macOS CocoaPods, Apple SwiftPM, iOS, and
-  Linux consumers all download and load the producer's exact archive; none of
-  those consumer jobs installs Rust, rebuilds native code, or falls back to the
-  repository-local Flutter plugin.
-- [ ] Refresh the checked-in `platform_package_increment` measurement from the
-  exact clean-CI five-platform archive; do not retain a partial local archive
-  fingerprint in a release commit.
-- [ ] Default Rust, WASM, npm, Dart, and Flutter dependency scans contain no
-  Merman, React, Streamdown, or Incremark production dependency.
-- [ ] `git diff --check` passes and no generated binary, cache, or unrelated
-  user change is staged.
-
-## Binding release chain
-
-- [ ] Pack and publish `@mdstream/core` only after WASM runtime and npm package
-  smoke pass. The producer job must validate inventory, dependency policy,
-  native-binary exclusion, and the absolute budget on the exact `.tgz` path
-  uploaded for trusted publishing. No first-party React package is part of the
-  release.
-- [ ] Publish the standalone Dart package `mdstream` first; it intentionally
-  contains no native binary and documents host-supplied library loading. Run
-  the archive-aware verifier on the producer `.tar.gz`, then prove Pub's
-  required repack preserves the same normalized file set and content.
-- [ ] Wait until Dart `mdstream X.Y.Z` is visible on pub.dev.
-- [ ] Publish `mdstream_flutter` from the assembled five-platform artifact; do
-  not rebuild native slices in the trusted publish job. Before publishing,
-  compare Pub's required repack with the verified archive by file path and
-  content digest.
-- [ ] Confirm npm and pub.dev trusted publishers are configured for
-  `.github/workflows/release.yml` and the `npm` / `pub.dev` environments.
-
-## Tag and release
-
-- [ ] Create and push `vX.Y.Z` from the verified commit.
-- [ ] Watch the release workflow until all crates.io, npm, Dart, Flutter, and
-  GitHub release jobs complete.
-- [ ] Confirm every registry exposes exactly `X.Y.Z`, package contents match
-  the uploaded artifacts, and release notes match the changelog section.
+- [ ] Match the tag version to `@mdstream/core` in
+  `bindings/typescript/package.json`.
+- [ ] Configure npm Trusted Publishing for `release-web.yml` and environment
+  `npm`. For token-based publishing, supply `NPM_TOKEN` to that environment
+  with publish access to `@mdstream/core`.
+- [ ] Run **Release Web** manually with `dry_run` enabled to build, test, and
+  pack with the release toolchain.
+- [ ] Push `web-vX.Y.Z`. The workflow checks the npm package and the Vite build
+  under `/subpath/`, then publishes the archive with `npm publish --provenance
+  --access public`.
+- [ ] Confirm `npm view @mdstream/core@X.Y.Z version` returns the tagged version
+  and the npm package page shows its provenance.

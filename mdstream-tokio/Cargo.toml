@@ -12,3 +12,6 @@ repository.workspace = true
 [dependencies]
 mdstream = { version = "0.4.0", path = "../mdstream" }
 tokio = { version = "1.44", features = ["sync", "time", "rt", "macros"] }
+
+[dev-dependencies]
+tokio = { version = "1.44", features = ["test-util"] }

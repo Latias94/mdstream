@@ -1,46 +1,22 @@
-# mdstream fuzzing
+# Fuzzing mdstream
 
-The fuzz package is intentionally outside the default workspace. Normal CI runs
-deterministic tests, examples, benchmark compilation, and packaging; fuzzing is a
-local hardening workflow because `cargo-fuzz` normally uses nightly Rust and
-long-running sanitizer builds.
+The fuzz targets use [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz)
+and the same document invariants as the conformance suite.
 
-## Setup
+- `stream_chunking` varies UTF-8 split schedules, flush cadence, tail repair,
+  and custom block configuration. The finalized tree must match a one-shot
+  parse with the same custom grammar and repair disabled.
+- `structured_pending` streams combinations of nested lists, fences, quotes,
+  tables, footnotes, citations, custom blocks, comments, and Unicode. It checks
+  fully projected live prefixes, repair source maps, reset, and atomic limit
+  rejection followed by a valid retry.
 
-```powershell
-cargo install cargo-fuzz
-rustup toolchain install nightly
+Check both binaries with stable Rust, then run either target with nightly.
+
+```sh
+cargo check --manifest-path fuzz/Cargo.toml --bins
+cargo +nightly fuzz run stream_chunking -- -max_total_time=60
+cargo +nightly fuzz run structured_pending -- -max_total_time=60
 ```
 
-## Targets
-
-Build all targets:
-
-```powershell
-cargo +nightly fuzz build
-```
-
-Run the stream chunking target:
-
-```powershell
-cargo +nightly fuzz run stream_chunking
-```
-
-Run the structured pending-scenario target:
-
-```powershell
-cargo +nightly fuzz run structured_pending
-```
-
-`stream_chunking` replays real `StreamEngine` change sets through an independent
-canonical reducer, compares normalized whole/split snapshots, forces atomic
-source/change/transaction/operation/dependency limit rejection, and checks that
-scanner compaction preserves late semantic correction. `structured_pending`
-selects one of the 20 shared paragraph/fence/container/table/Unicode scenarios,
-compares whole input with a fuzz-selected UTF-8 schedule capped at 256 chunks,
-replays both through the canonical reducer, and checks default engine budgets.
-
-The fuzz package is intentionally excluded from the workspace, so it keeps a
-small local chunking harness instead of importing `mdstream/tests` support
-modules. Keep the deterministic proptest support and this fuzz-local mirror
-aligned when changing chunking invariants.
+Pass a saved crash input to `cargo +nightly fuzz run <target> <input>` to replay it.

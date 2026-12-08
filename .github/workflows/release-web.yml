@@ -1,0 +1,70 @@
+name: Release Web
+
+on:
+  push:
+    tags: ['web-v*']
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build, test, and pack without publishing to npm
+        type: boolean
+        default: true
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: release-web-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish-npm:
+    runs-on: ubuntu-latest
+    environment: npm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: taiki-e/install-action@wasm-pack
+      - name: Install wasm-opt
+        run: sudo apt-get update && sudo apt-get install -y binaryen
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+      - name: Verify release tag and npm version
+        if: github.event_name != 'workflow_dispatch' || !inputs.dry_run
+        run: |
+          version=$(node -p 'require("./bindings/typescript/package.json").version')
+          if [[ "$GITHUB_REF_TYPE" != tag || "$GITHUB_REF_NAME" != "web-v$version" ]]; then
+            echo "Select the web-v$version tag that matches @mdstream/core." >&2
+            exit 1
+          fi
+      - name: Install an npm CLI with Trusted Publishing support
+        run: npm install --global npm@11
+      - run: pnpm install --frozen-lockfile
+      - name: Build and smoke-test the npm package
+        run: pnpm --filter @mdstream/core build
+      - run: pnpm --filter @mdstream/core typecheck
+      - run: pnpm --filter @mdstream/core test
+      - run: pnpm --filter @mdstream/example-web typecheck
+      - run: pnpm --filter @mdstream/example-web test
+      - run: pnpm --filter @mdstream/example-web build --base=/subpath/
+      - name: Pack the verified build
+        id: pack
+        working-directory: bindings/typescript
+        run: |
+          archive=$(npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP" --silent)
+          test -f "$RUNNER_TEMP/$archive"
+          echo "archive=$RUNNER_TEMP/$archive" >> "$GITHUB_OUTPUT"
+      - name: Publish to npm with provenance
+        if: github.event_name != 'workflow_dispatch' || !inputs.dry_run
+        env:
+          ARCHIVE: ${{ steps.pack.outputs.archive }}
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --provenance --access public "$ARCHIVE"

@@ -6,8 +6,7 @@
     "stripInternal": true,
     "noEmit": false,
     "outDir": "dist",
-    "rootDir": "src",
-    "types": []
+    "rootDir": "src"
   },
   "include": ["src/**/*.ts"],
   "exclude": ["tests", "vitest.config.ts"]

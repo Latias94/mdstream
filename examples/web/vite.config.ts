@@ -1,9 +1,6 @@
 import { defineConfig } from "vite";
 
 export default defineConfig({
-  server: {
-    fs: {
-      allow: ["../.."],
-    },
-  },
+  optimizeDeps: { exclude: ["@mdstream/core"] },
+  build: { assetsInlineLimit: 0 },
 });

@@ -1,0 +1,45 @@
+export const scenarios = [
+  {
+    label: "AI response",
+    chunks: [
+      "# *Streaming",
+      " Markdown*\n\n",
+      "An assistant can show the shape of an answer while the text is still arriving. A &am",
+      "p; B stays readable, even as an entity spans chunks.\n\n",
+      "## A quick example\n\n- Start with a small calculation:\n\n",
+      "  ```cpp\n  int total = 1 + 2;\n",
+      "  ```\n",
+      "- Then compare the available stages.\n\n",
+      "| Stage | Result |\n| :--- | :--- |\n",
+      "| Live | Provisional formatting |\n| Finished | Final Markdown |\n\n",
+      "> [!TIP]\n> A code block can close while its enclosing list is still streaming.\n\n",
+      "```mermaid\nflowchart LR\n",
+      "Input[Chunks] --> Parse[Parse]\n",
+      "Parse --> View[Render]\n",
+      "```\n\n",
+      "Read the [streaming guide](https://",
+      "commonmark.org/help/) for more Markdown examples. 🦀\n",
+    ],
+  },
+  {
+    label: "Unfinished formatting",
+    chunks: [
+      "# Draft in progress\n\n",
+      "Watch how **bold text",
+      "** and `inline code",
+      "` appear while their delimiters arrive.\n\n",
+      "Read the [streaming guide](https://",
+      "commonmark.org/help/) or compare it with this [unfinished link](https://ex",
+    ],
+  },
+  {
+    label: "Code inside a list · Issue #3",
+    chunks: [
+      "# Code inside a list\n\n- one:\n\n",
+      "  ```cpp\n",
+      "  x\n",
+      "  ```\n",
+      "- two: The code block above was already closed.\n",
+    ],
+  },
+] as const;

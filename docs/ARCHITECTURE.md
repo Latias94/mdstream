@@ -1,106 +1,135 @@
 # Architecture
 
-mdstream is a headless streaming content state engine. It owns canonical
-Markdown-derived state, not presentation. The public architecture separates
-source ingestion, deterministic reduction, host state projection, and derived
-content processing.
+## Workspace
 
-```text
-token chunks
-    -> mdstream::StreamEngine
-    -> mdstream_protocol::ChangeSet
-    -> mdstream_protocol::Reducer
-    -> Content IR views and ChangeImpact
-    -> optional atomic TransitionFacts
-    -> native or foreign-language state adapter
+| Crate | Role |
+| --- | --- |
+| `mdstream` | Synchronous engine, typed document, and update summaries. |
+| `mdstream-tokio` | Bounded async chunk coalescing and an actor that owns one stream. |
+| `mdstream-wasm` | WebAssembly binding used by `@mdstream/core`. Each stream owns one Rust document. |
+| `mdstream-conformance` | Private test crate with the CommonMark 0.31.2 corpus, document invariants, and work budgets. |
 
-ContentNode + semantic resource
-    -> mdstream_processors::ArtifactHost
-    -> version-checked derived artifact
-```
+`MdStream` owns a `Document` and the state needed to extend its projection. The
+host reads the document by reference and receives an owned `Update` from each
+successful mutation. Updates report changed and removed nodes, root and resource
+changes, source-backed text appends, and the remaining pending range. A host
+can use these hints to invalidate views and read the current document.
 
-## Ownership
+The document retains canonical UTF-8 source with CRLF and lone CR normalized
+to LF. The engine holds a trailing CR until it sees the next chunk or reaches
+`finish()`. `push_bytes()` validates each chunk independently, so byte-stream
+consumers must buffer incomplete UTF-8 code points before pushing.
 
-| Module | Owns | Does not own |
-| --- | --- | --- |
-| `mdstream-protocol` | Content IR, IDs, versions, changes, snapshots, reducer, lifecycle, wire schema, canonical-state limits | Markdown parsing, parser work budgets, UI state, processor execution |
-| `mdstream` | Streaming input, framing, Markdown compilation and its work budgets, reconciliation, semantic correction | Async runtime, renderer, artifact storage |
-| `mdstream-processors` | Processor requests, freshness keys, cancellation, artifact state and limits | Scheduling threads, sandboxing, canonical state |
-| `mdstream-tokio` | Lossless async input transport and actor lifecycle | Alternative document semantics |
-| `mdstream-bindings-core` | Stateful foreign-language sessions, command envelopes, typed transport errors | A second reducer or parser |
-| `mdstream-wasm` / `mdstream-ffi` | Thin ABI transports | Host framework state or rendering |
-| `@mdstream/core` / Dart / Flutter | Typed host views, subscriptions, batching, recovery ergonomics | Canonical reduction or Markdown rendering |
-| `mdstream-merman` | Optional Mermaid-to-SVG processor adapter | Default dependency or canonical Mermaid state |
+## Projection lifecycle
 
-`mdstream-conformance` is private test infrastructure. It owns fixtures,
-compatibility characterizations, schedule generation, replay laws, and frozen
-resource budgets.
+1. `push()` accepts canonical bytes and projects them immediately when a fast
+   path or compile checkpoint applies. `projection_cursor()` marks the byte
+   offset through which nodes reflect source, and `pending_source()` exposes
+   the unprojected suffix.
+2. `flush()` projects deferred bytes on demand. A live view can still contain
+   provisional nodes even when its pending range is empty.
+3. `finish()` runs the authoritative full parse with repair disabled, resolves
+   remaining canonical input, and marks every remaining node stable. Repeated
+   calls are idempotent. Further pushes require `reset()`.
+4. `reset()` clears source, projection, and compiler state, advances the
+   session generation, and keeps the builder configuration.
 
-## Canonical State
+## Core modules
 
-One `Document` owns source text. Content nodes store source/body ranges rather
-than copied body strings. A reducer accepts atomic changes only when epoch,
-sequence, predecessor, expected versions, and limits are valid. Invalid changes
-cannot partially mutate the document.
+### `frontier`
 
-Source progress and typed projection coverage use separate cursors. This keeps
-uncovered streaming bytes observable without requiring a second incremental
-CommonMark parser. See [ADR 0002](ADR_0002_PROJECTION_FRONTIER.md).
+The frontier separates a structurally settled prefix of top-level roots from
+an extendable suffix. A root freezes once its successor provides enough syntax
+context to parse it independently. The compiler can reproject a frozen root
+when a definition it depends on changes.
 
-Resource limits follow the same ownership boundary. `ProtocolLimits` bounds
-legal Content IR and reducer state without naming a parser. `CompilerLimits`
-bounds Markdown-specific event/classification work plus the compiler's retained
-definition registry, reverse dependency edges, and definition metadata. Engine,
-processor-host, and binding-wire limits remain separate because they constrain
-different failure domains.
+The scanner interprets indentation in columns with four-column tab stops.
+Its code fence context tracks marker, length, and enclosing list, blockquote,
+and footnote prefixes. Completing a valid nested closer updates the fence
+while its parent container can still accept input. This covers the indented
+list fence in [issue #3](https://github.com/Latias94/mdstream/issues/3).
 
-## Identity
+### `custom`
 
-`NodeId` is stable across chunk schedules and semantic correction inside one
-continuity generation. `NodeVersion` is a deterministic opaque compare-and-set
-value and changes when the node projection changes. Source offsets may guide
-reconciliation but are not identity.
+Register standalone tags such as `<thinking>` or directives such as `:::note`
+with `CustomBlockSpec` at build time. Custom matching respects Markdown
+container boundaries, fences, and HTML block context. Custom nodes carry
+attributes and body ranges. With `opaque(true)`, the body stays opaque to
+Markdown parsing and global definition collection.
 
-`ChangeImpact.changed_nodes` is the authoritative invalidation set for complete
-materialized node views. An equal `NodeVersion` does not prove that the full view
-is unchanged: `ContentNode.children.version` independently covers direct child
-identity and order, while resource changes may invalidate nodes that reference
-the resource.
+### `repair`
 
-`ProcessorInputVersion` is a separate deterministic compare token for the
-complete node-local processor input: the node projection, body text, referenced
-resource, and direct child-list topology. Adapters use it for matching caches
-and conditional processor admission. They must not substitute `NodeVersion`,
-because processor-visible context can change while the node projection version
-remains stable.
+`TailRepairOptions` enables an optional display projection for incomplete
+live syntax. Repair works on a temporary mutable-tail slice and preserves
+literal fenced code. An incomplete link can expose a pending link with no
+destination or render just its label, depending on `LinkRepairMode`.
 
-Across advanced recovery or another full replacement, hosts qualify UI identity
-with `(continuity generation, epoch, NodeId)`. A capture-disabled host advances
-its own generation whenever `ChangeImpact.full_replace` is true. A
-capture-enabled host receives the authoritative generation in transition facts.
+`repair_markdown_tail()` returns `RepairedTail` with piecewise byte ranges.
+Replacements map to the raw bytes they cover. Synthetic bytes map to a
+zero-width insertion anchor. Mapping a repaired offset or range snaps the
+result to UTF-8 boundaries in the raw slice. Document ranges and source remain
+canonical through repair, and finalization runs with repair disabled.
 
-Document lifecycle, node stability, and correction are independent axes:
+### `semantics`
 
-- an open document may contain provisional and stable nodes;
-- a stable node may receive a corrected projection under the same ID;
-- finalization is one terminal document transition, not a node status.
+`pulldown-cmark` supplies CommonMark parsing with enabled GFM extensions.
+The compiler turns parser events, custom matches, and definitions into typed
+nodes and shared resources. A reverse dependency index lets late link,
+footnote, and citation definitions refresh the roots that reference them. Work
+and limit checks are staged before the compiler applies its document patch.
 
-## Runtime Boundaries
+## Closure and text
 
-The engine and reducer are synchronous and runtime-independent. Tokio, browser
-workers, Dart isolates, and application task schedulers live above that
-boundary. Processor code runs outside reducer and FFI critical sections. An
-in-process processor is trusted cooperative code; untrusted processors require
-caller-provided process or worker isolation.
+`Stability::Provisional` means a node is in the mutable frontier.
+`Stability::Stable` means the root is structurally settled, with targeted
+semantic changes still possible. `Node::is_closed()` answers the node-local
+closure question. A closed fence can appear inside a provisional list, and a
+fence that reaches EOF without a closing delimiter can be stable.
 
-## Framework Boundary
+`Node::source` covers the source span and `Node::body` selects its body. Both
+are byte ranges into canonical source. `Document::raw_source()` returns the
+original canonical spelling. On leaves, `display_text()` resolves
+`SemanticText::Source` by borrowing the body slice or
+`SemanticText::Normalized` by borrowing stored text. Normalized text covers
+cases such as decoded `&amp;`, escapes, and container-stripped code lines.
+Walk `children` to render formatting, or use `collect_plain_text()` for a
+plain semantic string.
 
-Rust UIs consume the reducer directly. `@mdstream/core` is the complete
-framework-neutral web surface. React, Vue, Svelte, Solid, and other frameworks
-bind its external stores to their native state primitive. mdstream does not
-ship a React package or renderer. Flutter is first-party because the package
-also owns native binary delivery and platform loading; it still ships no
-widgets or rendering policy. See [ADR 0004](ADR_0004_FRAMEWORK_NEUTRAL_WEB_BINDINGS.md).
-Hosts that need change classification opt into the same transition-facts
-contract without adopting an mdstream renderer. See
-[ADR 0005](ADR_0005_HOST_TRANSITION_FACTS.md).
+## Identity and derived work
+
+Node IDs are scoped to a stream session. `NodeVersion` tracks changes to the
+node's projection, `children_version` tracks its direct child topology, and
+`input_revision` tracks derived input changes, including descendant and
+referenced resource changes. Treat IDs and versions as opaque values. The
+conformance suite compares final semantics independently of the identities
+allocated along each chunk schedule.
+
+Capture a `FreshnessKey` with the node ID, processor configuration version,
+and host-issued request generation before dispatching work. At completion,
+`is_current()` checks the session, node input revision, and configuration.
+Compare `request_generation` with the latest request for that processor and
+node as well. The token uses counters with no allocation or hashing. Keep
+rendered artifacts and request tracking in the host.
+
+## Limits and work bounds
+
+`Limits` bounds canonical bytes, live nodes, nesting, retained definitions and
+reverse edges, custom attributes, and metadata bytes. A rejected operation
+leaves the document, pending CR, compiler state, and metrics unchanged. On a
+rejected push the caller retains the rejected input and can retry with input
+that fits. `immediate_compile_bytes` is a scheduling threshold for the
+frontier.
+
+Eligible text and open-fence appends update the leaf and its ancestor chain
+without reparsing the existing body. Larger mutable tails use geometric size
+checkpoints with additional compiles on structural boundaries. Settled roots
+are reused during ordinary live compilation. Late definitions can trigger
+selective reparse, and the reference expansion budget can require a full
+compile. `finish()` always makes a full pass.
+
+The [complexity tests](../mdstream-conformance/tests/complexity.rs) enforce
+work counters for one-byte paragraph and fence appends, tables, many settled
+headings, and late definitions. `StreamMetrics` exposes the same counters to
+hosts. Explicit `flush()` calls and syntax that forces repeated compilation
+can increase total parse work. A flush cadence tied to UI frames avoids
+repeatedly projecting a large mutable tail for every token.
