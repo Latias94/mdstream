@@ -59,9 +59,11 @@ package version in the commit it points to.
 
 - [ ] Match the tag version to `@mdstream/core` in
   `bindings/typescript/package.json`.
-- [ ] Configure npm Trusted Publishing for `release-web.yml` and environment
-  `npm`. For token-based publishing, supply `NPM_TOKEN` to that environment
-  with publish access to `@mdstream/core`.
+- [ ] Configure npm Trusted Publishing (OIDC) on `npmjs.com` for `@mdstream/core`
+  with workflow `release-web.yml` and GitHub environment `npm` (note: npm
+  requires the package to exist on the registry first before Trusted Publishers
+  can be attached, so the very first release is published manually once; after
+  that, no `NPM_TOKEN` secret is required).
 - [ ] Run **Release Web** manually with `dry_run` enabled to build, test, and
   pack with the release toolchain.
 - [ ] Push `web-vX.Y.Z`. The workflow checks the npm package and the Vite build
